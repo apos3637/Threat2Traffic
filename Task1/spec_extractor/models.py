@@ -1,6 +1,6 @@
 """Output data models for Environment Specification."""
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional
 from enum import Enum
 from datetime import datetime
@@ -137,11 +137,15 @@ class NetworkConstraint:
     uses_tor: bool = False
     uses_proxy: bool = False
     confidence: float = 0.0
+    # None preserves older documents. An explicit empty list means observations only.
+    required_protocols: Optional[List[NetworkProtocol]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "requires_internet": self.requires_internet,
             "protocols": [p.value for p in self.protocols],
+            **({"required_protocols": [p.value for p in self.required_protocols]}
+               if self.required_protocols is not None else {}),
             "ports": self.ports,
             "domains": self.domains,
             "ip_addresses": self.ip_addresses,
@@ -163,6 +167,7 @@ class HardwareProfile:
     vm_detection: bool = False  # Whether it detects VMs
     sandbox_detection: bool = False  # Whether it detects sandboxes
     confidence: float = 0.0
+    requires_temporary_storage: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -172,6 +177,7 @@ class HardwareProfile:
             "requires_gpu": self.requires_gpu,
             "vm_detection": self.vm_detection,
             "sandbox_detection": self.sandbox_detection,
+            **({"requires_temporary_storage": True} if self.requires_temporary_storage else {}),
             "confidence": self.confidence,
         }
 
@@ -249,6 +255,22 @@ class AttackChainStep:
         }
 
 
+@dataclass(frozen=True)
+class ConstraintCoverage:
+    """One local record per accepted conclusion. Platform inputs exclude graph prose."""
+    conclusion_id: str
+    category: str
+    status: str  # mapped, advisory or unsupported
+    field: Optional[str]
+    detail: Optional[str] = None  # Retain constraints with no typed representation.
+
+    def __post_init__(self):
+        if self.status not in ("mapped", "advisory", "unsupported"):
+            raise ValueError("Unknown Task1 constraint coverage status")
+        if self.status == "mapped" and not self.field:
+            raise ValueError("A mapped constraint needs a specification field")
+
+
 @dataclass
 class EnvironmentSpecification:
     """Complete environment specification output from Stage I."""
@@ -270,6 +292,8 @@ class EnvironmentSpecification:
     # Timestamps
     created_at: datetime = field(default_factory=datetime.now)
     analysis_duration_seconds: float = 0.0
+    required_permissions: List[str] = field(default_factory=list)
+    constraint_coverage: List[ConstraintCoverage] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -278,6 +302,9 @@ class EnvironmentSpecification:
             "software_dependencies": [d.to_dict() for d in self.software_dependencies],
             "network_constraints": self.network_constraints.to_dict(),
             "hardware_profile": self.hardware_profile.to_dict(),
+            **({"required_permissions": self.required_permissions} if self.required_permissions else {}),
+            **({"constraint_coverage": [asdict(c) for c in self.constraint_coverage]}
+               if self.constraint_coverage else {}),
             "mitre_mapping": [m.to_dict() for m in self.mitre_mapping],
             "threat_profile": self.threat_profile.to_dict() if self.threat_profile else None,
             "attack_chain": [s.to_dict() for s in self.attack_chain],

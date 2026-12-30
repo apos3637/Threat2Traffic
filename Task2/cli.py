@@ -1,162 +1,93 @@
 #!/usr/bin/env python3
-"""CLI interface for Stage II tools: Constraint Acquisition and Validation.
+"""CLI for platform-independent Terraform generation and legacy Stage II tools.
 
-Two independent subcommands:
+Independent subcommands:
+  platforms   - List available IaC platforms
+  analyze     - Export portable Task1 evidence without selecting a platform
+  iac         - Generate and plan Terraform for a selected platform
+  qemu-iac    - Alias for iac --platform qemu
   constraint  - Compile platform constraints (LocalSchema) from a spec
   validate    - Run syntax/semantic validation on HCL files
+  qemu-check  - Check a local QEMU profile without booting a guest
 """
 
 import argparse
 import asyncio
-import sys
 import json
+import sys
+import tomllib
+from contextlib import redirect_stdout
 from pathlib import Path
 
 # Add parent to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from Task2.config import get_config
-from Task2.models import ValidationResult
+from Task2.iac.spec import load_spec_from_file
 
 
-# ---------------------------------------------------------------------------
-# Spec loader (moved from orchestrator.py)
-# ---------------------------------------------------------------------------
+def cmd_platforms(args):
+    """List registrations without importing any platform implementations."""
+    from Task2.iac.registry import list_platforms
 
-def load_spec_from_file(filepath: Path):
-    """Load an EnvironmentSpecification from a JSON file."""
-    from Task1.spec_extractor.models import (
-        EnvironmentSpecification,
-        OSRequirement,
-        SoftwareDependency,
-        NetworkConstraint,
-        NetworkEndpoint,
-        HardwareProfile,
-        MITREMapping,
-        ThreatProfile,
-        AttackChainStep,
-        OSFamily,
-        Architecture,
-        NetworkProtocol,
-        ThreatCategory,
-    )
+    try:
+        names = list_platforms()
+    except ValueError as exc:
+        if args.json:
+            print(json.dumps({"status": "failed", "error": str(exc)}, ensure_ascii=False))
+            sys.exit(1)
+        sys.exit(str(exc))
+    if args.json:
+        print(json.dumps({"platforms": names}, indent=2, ensure_ascii=False))
+    else:
+        for name in names:
+            print(name)
 
-    with open(filepath, "r") as f:
-        data = json.load(f)
 
-    os_data = data.get("os_requirements", {})
-    os_requirements = OSRequirement(
-        family=OSFamily(os_data.get("family", "unknown")),
-        min_version=os_data.get("min_version"),
-        max_version=os_data.get("max_version"),
-        specific_versions=os_data.get("specific_versions", []),
-        architecture=Architecture(os_data.get("architecture", "unknown")),
-        language=os_data.get("language"),
-        required_features=os_data.get("required_features", []),
-        confidence=os_data.get("confidence", 0.0),
-    )
+def cmd_analyze(args):
+    from Task2.iac.analysis import export
 
-    software_dependencies = []
-    for dep_data in data.get("software_dependencies", []):
-        software_dependencies.append(SoftwareDependency(
-            name=dep_data.get("name", ""),
-            type=dep_data.get("type", ""),
-            version_constraint=dep_data.get("version_constraint"),
-            required=dep_data.get("required", True),
-            purpose=dep_data.get("purpose"),
-            confidence=dep_data.get("confidence", 0.0),
-        ))
+    try:
+        with redirect_stdout(sys.stderr if args.json else sys.stdout):
+            result = export(file_hash=args.hash, report_path=args.report, backend=args.backend)
+    except Exception as exc:
+        if args.json:
+            print(json.dumps({"status": "failed", "error": str(exc)}, ensure_ascii=False))
+            sys.exit(1)
+        sys.exit(f"Analysis failed: {exc}")
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        print(f"Analysis saved to {result['directory']}")
 
-    net_data = data.get("network_constraints", {})
-    endpoints = []
-    for ep_data in net_data.get("endpoints", []):
-        endpoints.append(NetworkEndpoint(
-            type=ep_data.get("type", ""),
-            value=ep_data.get("value", ""),
-            port=ep_data.get("port"),
-            protocol=NetworkProtocol(ep_data.get("protocol", "tcp")),
-            purpose=ep_data.get("purpose"),
-        ))
 
-    network_constraints = NetworkConstraint(
-        requires_internet=net_data.get("requires_internet", True),
-        protocols=[NetworkProtocol(p) for p in net_data.get("protocols", [])],
-        ports=net_data.get("ports", []),
-        domains=net_data.get("domains", []),
-        ip_addresses=net_data.get("ip_addresses", []),
-        endpoints=endpoints,
-        dns_servers=net_data.get("dns_servers", []),
-        uses_tor=net_data.get("uses_tor", False),
-        uses_proxy=net_data.get("uses_proxy", False),
-        confidence=net_data.get("confidence", 0.0),
-    )
+def cmd_iac(args):
+    """Generate and plan a lab. Apply only on an explicit --apply."""
+    from Task2.iac.registry import load_adapter
 
-    hw_data = data.get("hardware_profile", {})
-    hardware_profile = HardwareProfile(
-        min_memory_mb=hw_data.get("min_memory_mb"),
-        min_disk_mb=hw_data.get("min_disk_mb"),
-        cpu_features=hw_data.get("cpu_features", []),
-        requires_gpu=hw_data.get("requires_gpu", False),
-        vm_detection=hw_data.get("vm_detection", False),
-        sandbox_detection=hw_data.get("sandbox_detection", False),
-        confidence=hw_data.get("confidence", 0.0),
-    )
+    folder = None
+    try:
+        with redirect_stdout(sys.stderr if args.json else sys.stdout):
+            adapter = load_adapter(args.platform)
+            from Task2.iac.pipeline import Pipeline
 
-    mitre_mapping = []
-    for mitre_data in data.get("mitre_mapping", []):
-        mitre_mapping.append(MITREMapping(
-            technique_id=mitre_data.get("technique_id", ""),
-            technique_name=mitre_data.get("technique_name", ""),
-            tactic=mitre_data.get("tactic", ""),
-            description=mitre_data.get("description"),
-            evidence=mitre_data.get("evidence", []),
-            confidence=mitre_data.get("confidence", 0.0),
-        ))
-
-    threat_profile = None
-    threat_data = data.get("threat_profile")
-    if threat_data:
-        threat_profile = ThreatProfile(
-            primary_category=ThreatCategory(threat_data.get("primary_category", "unknown")),
-            secondary_categories=[ThreatCategory(c) for c in threat_data.get("secondary_categories", [])],
-            family_name=threat_data.get("family_name"),
-            variant=threat_data.get("variant"),
-            aliases=threat_data.get("aliases", []),
-            severity=threat_data.get("severity", 0.0),
-            capabilities=threat_data.get("capabilities", []),
-            target_sectors=threat_data.get("target_sectors", []),
-            attribution=threat_data.get("attribution"),
-            first_seen=threat_data.get("first_seen"),
-            confidence=threat_data.get("confidence", 0.0),
-        )
-
-    attack_chain = []
-    for step_data in data.get("attack_chain", []):
-        attack_chain.append(AttackChainStep(
-            order=step_data.get("order", 0),
-            phase=step_data.get("phase", ""),
-            action=step_data.get("action", ""),
-            technique_id=step_data.get("technique_id"),
-            artifacts=step_data.get("artifacts", []),
-            network_activity=step_data.get("network_activity", []),
-        ))
-
-    metadata = data.get("metadata", {})
-
-    return EnvironmentSpecification(
-        sample_hash=data.get("sample_hash", ""),
-        os_requirements=os_requirements,
-        software_dependencies=software_dependencies,
-        network_constraints=network_constraints,
-        hardware_profile=hardware_profile,
-        mitre_mapping=mitre_mapping,
-        threat_profile=threat_profile,
-        attack_chain=attack_chain,
-        grounded_extension_size=metadata.get("grounded_extension_size", 0),
-        deliberation_rounds=metadata.get("deliberation_rounds", 0),
-        total_hypotheses=metadata.get("total_hypotheses", 0),
-        conflicts_resolved=metadata.get("conflicts_resolved", 0),
-    )
+            pipeline = Pipeline(adapter)
+            spec = load_spec_from_file(args.spec) if args.spec else None
+            folder = pipeline.generate(
+                args.profile, file_hash=args.hash, report_path=args.report, spec=spec,
+                backend=args.backend, replay=args.replay, analysis_dir=args.analysis,
+            )
+            result = pipeline.terraform(folder, apply=args.apply)
+    except Exception as exc:
+        # Third-party adapters can raise their own error types.
+        result = {"status": "failed", "error": str(exc)}
+        if folder is not None:
+            result["directory"] = str(folder)
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    if result["status"] == "failed":
+        sys.exit(1 if args.json else f"Lab failed: {result['error']}")
+    if not args.json:
+        print(f"Lab {result['status']}. Results saved to {Path(result['directory']) / 'run.json'}")
 
 
 # ---------------------------------------------------------------------------
@@ -165,6 +96,8 @@ def load_spec_from_file(filepath: Path):
 
 def cmd_constraint(args):
     """Compile platform constraints from spec, or dump full provider schema."""
+    from Task2.config import get_config
+
     provider = args.provider or get_config().default_provider
 
     # --prompt requires --spec
@@ -236,27 +169,73 @@ def cmd_constraint(args):
 
 
 # ---------------------------------------------------------------------------
+# Subcommand: qemu-check
+# ---------------------------------------------------------------------------
+
+def cmd_qemu_check(args):
+    """Check a local VM profile without a Terraform or libvirt connection."""
+    import yaml
+    from Task2.validators.qemu_hvf import check_profile
+
+    try:
+        spec = load_spec_from_file(args.spec) if args.spec else None
+        report = check_profile(args.profile, spec, args.require_offline)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, yaml.YAMLError) as exc:
+        report = {"valid": False, "errors": [str(exc)], "warnings": []}
+
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        if "profile" in report:
+            profile, host, image = report["profile"], report["host"], report["image"]
+            print(f"Host: {host['logical_cpus']} logical CPUs, {host['memory_mb']} MiB RAM")
+            print(f"Guest: {profile['os_family']} {profile['architecture']} / "
+                  f"{profile['machine']} / {profile['accelerator']} / CPU {profile['cpu']}, "
+                  f"{profile['vcpus']} vCPUs, {profile['memory_mb']} MiB RAM")
+            print(f"Disk: {profile['image']} ({image['format']}, "
+                  f"{image['virtual_bytes'] / 2**30:g} GiB virtual)")
+            net = profile["network"]
+            print(f"Network: {net['mode']}")
+            for rule in net["forwards"]:
+                print(f"  {rule['protocol']} {rule['host_address'] or '*'}:{rule['host_port']}"
+                      f" -> {rule['guest_address'] or 'guest'}:{rule['guest_port']}")
+        for warning in report["warnings"]:
+            print(f"[WARNING] {warning}")
+        for error in report["errors"]:
+            print(f"[ERROR] {error}")
+        print("Overall:", "PASS" if report["valid"] else "FAIL")
+    sys.exit(0 if report["valid"] else 1)
+
+
+# ---------------------------------------------------------------------------
 # Subcommand: validate
 # ---------------------------------------------------------------------------
 
 def cmd_validate(args):
-    """Run syntax and/or semantic validation on an HCL file."""
-    if not args.hcl.exists():
-        print(f"Error: HCL file not found: {args.hcl}", file=sys.stderr)
-        sys.exit(1)
-
-    hcl_code = args.hcl.read_text()
-
-    from Task2.validators.syntax_validator import SyntaxValidator
+    """Run syntax and/or semantic validation on HCL or generated Terraform."""
+    from Task2.models import ValidationIssue, ValidationResult, ValidationSeverity, ValidationTier
+    from Task2.validators.syntax_validator import TerraformBundle, SyntaxValidator
     from Task2.validators.semantic_validator import SemanticValidator
-
-    if not SyntaxValidator.is_available():
-        print("Error: terraform not found in PATH", file=sys.stderr)
-        sys.exit(1)
 
     results: list[dict] = []
 
     async def run_validation():
+        if args.hcl.name.endswith(".tf.json"):
+            from Task2.iac.registry import load_adapter
+
+            if args.provider not in (None, "qemu"):
+                raise ValueError("Use --platform to validate generated Terraform JSON")
+            # The bundle checks platform.json. Never select a plugin from file contents.
+            platform = args.platform if args.platform is not None else "qemu"
+            hcl_code = TerraformBundle(args.hcl, load_adapter(platform))
+        else:
+            if args.platform is not None:
+                raise ValueError("--platform requires a generated main.tf.json")
+            hcl_code = args.hcl.read_text(encoding="utf-8")
+
+        if not SyntaxValidator.is_available():
+            raise FileNotFoundError("Terraform not found in PATH or .tools/terraform")
+
         # V_Γ: Syntax validation
         syntax_validator = SyntaxValidator()
         syntax_result = await syntax_validator.validate(hcl_code)
@@ -268,7 +247,7 @@ def cmd_validate(args):
 
             # Optionally load provider for provider-specific checks
             provider = None
-            if args.provider:
+            if args.provider and not isinstance(hcl_code, TerraformBundle):
                 try:
                     provider = _get_provider(args.provider)
                 except Exception:
@@ -279,7 +258,15 @@ def cmd_validate(args):
             )
             results.append(semantic_result.to_dict())
 
-    asyncio.run(run_validation())
+    try:
+        with redirect_stdout(sys.stderr if args.json else sys.stdout):
+            asyncio.run(run_validation())
+    except Exception as exc:
+        issue = ValidationIssue(
+            tier=ValidationTier.SYNTAX, severity=ValidationSeverity.ERROR,
+            file=str(args.hcl), message=f"Validation failed: {exc}",
+        )
+        results.append(ValidationResult(False, ValidationTier.SYNTAX, [issue]).to_dict())
 
     combined = {
         "file": str(args.hcl),
@@ -316,49 +303,82 @@ def cmd_validate(args):
 
 
 def _get_provider(provider_name: str):
-    """Instantiate an IaCProvider by name."""
-    from Task2.providers.tencentcloud import TencentCloudProvider
-    from Task2.providers.qemu import QemuProvider
-
-    providers = {
-        "tencentcloud": TencentCloudProvider,
-        "qemu": QemuProvider,
-    }
-
-    cls = providers.get(provider_name)
-    if cls is None:
-        raise ValueError(f"Unknown provider: {provider_name}")
-    return cls()
+    """Instantiate a legacy provider for native HCL validation."""
+    if provider_name == "tencentcloud":
+        from Task2.providers.tencentcloud import TencentCloudProvider
+        return TencentCloudProvider()
+    if provider_name == "qemu":
+        from Task2.providers.qemu import QemuProvider
+        return QemuProvider()
+    raise ValueError(f"Unknown provider: {provider_name}")
 
 
 # ---------------------------------------------------------------------------
 # Argument parsing
 # ---------------------------------------------------------------------------
 
+class _ArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        if "--json" in sys.argv[1:]:
+            print(json.dumps({"status": "failed", "error": message}, ensure_ascii=False))
+            self.exit(2)
+        super().error(message)
+
+
+def _add_analysis_arguments(parser):
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--hash", help="Query VirusTotal file and behavior reports by hash")
+    source.add_argument("--report", type=Path, help="Local VTClient.get_full_report JSON, skip VT requests")
+    parser.add_argument("--backend", choices=["codex", "openai", "report"], default="codex",
+                        help="Task1 backend only. The report baseline skips model analysis")
+    parser.add_argument("--json", action="store_true", help="Print a JSON result and send logs to stderr")
+    return source
+
+
+def _add_iac_arguments(parser):
+    source = _add_analysis_arguments(parser)
+    source.add_argument("--spec", type=Path, help="Skip Task1 and design Terraform from a specification")
+    source.add_argument("--analysis", type=Path, metavar="DIR",
+                        help="Reuse a run's analysis and evidence to design new Terraform for this platform")
+    source.add_argument("--replay", type=Path, help="Reuse a saved lab directory offline without model or VT calls")
+    parser.add_argument("--profile", type=Path, required=True, help="Target platform profile")
+    parser.add_argument("--apply", action="store_true", help="Apply the reviewed Terraform plan")
+
+
 def parse_args():
-    parser = argparse.ArgumentParser(
-        description="Stage II Tools: Constraint Acquisition and Validation",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  # Dump full provider schema (YAML)
-  python -m Task2.cli constraint --provider tencentcloud
-
-  # Compile constraints for a spec
-  python -m Task2.cli constraint --spec output/sample_spec.json --provider tencentcloud
-
-  # Validate an HCL file (syntax + semantic)
-  python -m Task2.cli validate --hcl main.tf --provider tencentcloud
-
-  # Syntax-only validation
-  python -m Task2.cli validate --hcl main.tf --syntax-only
-
-  # JSON output
-  python -m Task2.cli constraint --spec output/sample_spec.json --json
-        """,
+    parser = _ArgumentParser(
+        description="Threat2Traffic · Analyze reports and generate reviewed Terraform with Codex CLI",
+        epilog="Analysis is platform-independent. Select an adapter with iac --platform. "
+               "Deployment requires --apply.",
     )
 
+    with (Path(__file__).resolve().parents[1] / "pyproject.toml").open("rb") as project:
+        version = tomllib.load(project)["project"]["version"]
+    parser.add_argument("--version", action="version", version=f"Threat2Traffic {version}")
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    p_platforms = subparsers.add_parser("platforms", help="List installed IaC platforms")
+    p_platforms.add_argument("--json", action="store_true", help="Output as JSON only")
+
+    p_analysis = subparsers.add_parser("analyze", help="Export a portable analysis and evidence directory")
+    _add_analysis_arguments(p_analysis)
+
+    p_iac = subparsers.add_parser("iac", allow_abbrev=False,
+                                  help="Generate and plan Terraform for a selected platform")
+    p_iac.add_argument("--platform", required=True, metavar="NAME", help="A name from the platforms command")
+    _add_iac_arguments(p_iac)
+
+    p_alias = subparsers.add_parser("qemu-iac", allow_abbrev=False, help="Alias for iac --platform qemu")
+    p_alias.set_defaults(platform="qemu")
+    _add_iac_arguments(p_alias)
+
+    p_qemu = subparsers.add_parser(
+        "qemu-check", help="Check a local QEMU profile without starting a VM",
+    )
+    p_qemu.add_argument("--profile", type=Path, required=True, help="Local YAML profile")
+    p_qemu.add_argument("--spec", type=Path, help="Optional Task1 environment specification JSON")
+    p_qemu.add_argument("--require-offline", action="store_true", help="Require no network card")
+    p_qemu.add_argument("--json", action="store_true", help="Output as JSON only")
 
     # --- constraint subcommand ---
     p_constraint = subparsers.add_parser(
@@ -384,15 +404,20 @@ Examples:
     # --- validate subcommand ---
     p_validate = subparsers.add_parser(
         "validate",
-        help="Run syntax/semantic validation on a Terraform HCL file",
+        help="Validate native Terraform HCL or a generated main.tf.json bundle",
     )
     p_validate.add_argument(
         "--hcl", type=Path, required=True,
-        help="Path to Terraform HCL file to validate",
+        help="Path to native HCL or generated main.tf.json",
     )
-    p_validate.add_argument(
+    target = p_validate.add_mutually_exclusive_group()
+    target.add_argument(
+        "--platform", metavar="NAME",
+        help="Platform for generated Terraform JSON (defaults to qemu)",
+    )
+    target.add_argument(
         "--provider", type=str, choices=["tencentcloud", "qemu"],
-        default=None, help="Provider for provider-specific checks",
+        default=None, help="Legacy provider for native HCL checks",
     )
     p_validate.add_argument(
         "--syntax-only", action="store_true",
@@ -411,10 +436,18 @@ Examples:
 
 def cli_main():
     args = parse_args()
-    if args.command == "constraint":
+    if args.command == "platforms":
+        cmd_platforms(args)
+    elif args.command == "analyze":
+        cmd_analyze(args)
+    elif args.command in ("iac", "qemu-iac"):
+        cmd_iac(args)
+    elif args.command == "constraint":
         cmd_constraint(args)
     elif args.command == "validate":
         cmd_validate(args)
+    elif args.command == "qemu-check":
+        cmd_qemu_check(args)
 
 
 if __name__ == "__main__":

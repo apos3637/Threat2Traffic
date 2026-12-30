@@ -4,12 +4,15 @@ Implements: π(h) = α·Conf(h) + β·Support(h)
 where α = 0.7, β = 0.3 (default)
 """
 
-from typing import List, Optional
 from dataclasses import dataclass
+from decimal import Decimal
+from fractions import Fraction
+from math import isfinite
+from typing import List, Optional
 
 from .models import Argument, ArgumentationFramework
 from ..evidence_graph.graph import EvidenceGraph
-from ..evidence_graph.models import EvidenceNode, NodeType
+from ..evidence_graph.models import EvidenceNode
 
 
 @dataclass
@@ -21,9 +24,13 @@ class PreferenceConfig:
     def __post_init__(self):
         # Normalize weights
         total = self.alpha + self.beta
+        if self.alpha < 0 or self.beta < 0 or not isfinite(total) or total == 0:
+            raise ValueError("Preference weights must be finite, nonnegative and have a positive sum")
         if total != 1.0:
-            self.alpha = self.alpha / total
-            self.beta = self.beta / total
+            # Normalizing a saved pair a second time must not change its scores.
+            alpha, beta = Decimal(str(self.alpha)), Decimal(str(self.beta))
+            self.alpha = float(alpha / (alpha + beta))
+            self.beta = float(beta / (alpha + beta))
 
 
 class PreferenceCalculator:
@@ -39,7 +46,7 @@ class PreferenceCalculator:
     def calculate_preference(
         self,
         confidence: float,
-        support_degree: float,
+        support_degree: float | Fraction,
     ) -> float:
         """Calculate preference score.
 
@@ -50,10 +57,22 @@ class PreferenceCalculator:
         Returns:
             π(h) = α·Conf(h) + β·Support(h)
         """
-        return (
-            self.config.alpha * confidence +
-            self.config.beta * support_degree
+        if not isfinite(confidence) or not isfinite(support_degree):
+            raise ValueError("Preference inputs must be finite")
+        # Use the original observation ratio for graph scores. Rounding 8/12
+        # to a decimal float before weighting can break an exact tie.
+        support = support_degree if isinstance(support_degree, Fraction) else Fraction(str(support_degree))
+        return float(
+            Fraction(str(self.config.alpha)) * Fraction(str(confidence))
+            + Fraction(str(self.config.beta)) * support
         )
+
+    @staticmethod
+    def _support_degrees(graph: EvidenceGraph) -> dict[str, Fraction]:
+        counts = {hyp.id: len(graph.get_supporting_observations(hyp.id))
+                  for hyp in graph.get_hypotheses()}
+        maximum = max(counts.values(), default=0) or 1
+        return {key: Fraction(count, maximum) for key, count in counts.items()}
 
     def calculate_support_degree(
         self,
@@ -64,16 +83,7 @@ class PreferenceCalculator:
 
         Support(h) = number of supporting observations / max observations for any hypothesis
         """
-        supporting_obs = graph.get_supporting_observations(hypothesis.id)
-        support_count = len(supporting_obs)
-
-        # Get max support across all hypotheses for normalization
-        max_support = 1  # Avoid division by zero
-        for hyp in graph.get_hypotheses():
-            count = len(graph.get_supporting_observations(hyp.id))
-            max_support = max(max_support, count)
-
-        return support_count / max_support
+        return float(self._support_degrees(graph).get(hypothesis.id, 0))
 
     def calculate_argument_preference(
         self,
@@ -94,18 +104,11 @@ class PreferenceCalculator:
 
         If graph is provided, recalculates support degrees from evidence.
         """
+        degrees = self._support_degrees(graph) if graph is not None else {}
         for arg in framework.arguments.values():
-            # Update support degree if graph is available
-            if graph:
-                hyp_node = graph.get_node(arg.hypothesis_id)
-                if hyp_node:
-                    arg.support_degree = self.calculate_support_degree(hyp_node, graph)
-
-            # Calculate and update preference
-            arg.preference = self.calculate_preference(
-                arg.confidence,
-                arg.support_degree,
-            )
+            support = degrees.get(arg.hypothesis_id, arg.support_degree)
+            arg.preference = self.calculate_preference(arg.confidence, support)
+            arg.support_degree = float(support)
 
     def compare_arguments(self, arg1: Argument, arg2: Argument) -> int:
         """Compare two arguments by preference.
@@ -115,6 +118,8 @@ class PreferenceCalculator:
             -1 if arg1 < arg2 (arg2 preferred)
             0 if equal
         """
+        if not isfinite(arg1.preference) or not isfinite(arg2.preference):
+            raise ValueError("Argument preferences must be finite")
         if arg1.preference > arg2.preference:
             return 1
         elif arg1.preference < arg2.preference:
@@ -125,9 +130,12 @@ class PreferenceCalculator:
         self,
         arg1: Argument,
         arg2: Argument,
-    ) -> Argument:
-        """Get the stronger of two arguments by preference."""
-        return arg1 if arg1.preference >= arg2.preference else arg2
+    ) -> Optional[Argument]:
+        """Return the strictly preferred argument, or None for a tie."""
+        order = self.compare_arguments(arg1, arg2)
+        if order == 0:
+            return None
+        return arg1 if order > 0 else arg2
 
     def rank_arguments(
         self,
@@ -153,9 +161,8 @@ class PreferenceCalculator:
 class PreferenceBasedAttackResolver:
     """Resolve attacks based on preference scores.
 
-    In preference-based argumentation:
-    - An attack from a to b is successful if π(a) > π(b)
-    - Otherwise, the attack is "defeated" by the higher preference
+    Only a strictly stronger target defeats an attack. A tied conflict
+    therefore keeps both directions until the grounded extension is computed.
     """
 
     def __init__(self, calculator: PreferenceCalculator):
@@ -168,9 +175,9 @@ class PreferenceBasedAttackResolver:
     ) -> bool:
         """Check if an attack is successful based on preference.
 
-        Attack from attacker to target succeeds if π(attacker) > π(target).
+        Attack from attacker to target succeeds if π(attacker) >= π(target).
         """
-        return attacker.preference > target.preference
+        return self.calculator.compare_arguments(attacker, target) >= 0
 
     def filter_successful_attacks(
         self,
@@ -187,7 +194,7 @@ class PreferenceBasedAttackResolver:
         for arg in framework.arguments.values():
             filtered.add_argument(arg)
 
-        # Only keep attacks where attacker has higher preference
+        # Preserve the original directions of tied attacks.
         for attack in framework.attacks:
             attacker = framework.arguments.get(attack.attacker_id)
             target = framework.arguments.get(attack.target_id)

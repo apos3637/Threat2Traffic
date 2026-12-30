@@ -1,15 +1,15 @@
 """Deliberation coordinator for multi-round adversarial resolution."""
 
-import json
+from collections import defaultdict
+from decimal import Decimal
 import uuid
-from typing import Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
-from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Set, TYPE_CHECKING
+from dataclasses import asdict, dataclass, field
 
 from ..evidence_graph.models import (
     EvidenceNode,
     EvidenceEdge,
     EdgeType,
-    NodeType,
     SourceType,
     ConstraintCategory,
     HypothesisConflict,
@@ -22,15 +22,12 @@ from ..argumentation.models import (
     ExtensionResult,
 )
 from ..argumentation.preference import PreferenceCalculator, PreferenceConfig
-from ..argumentation.grounded_extension import GroundedExtensionSolver
+from ..argumentation.grounded_extension import GroundedExtensionConfig, GroundedExtensionSolver
 from ..utils.llm_client import LLMClient
 from ..utils.logger import get_logger
 from ..agents.prompts import DELIBERATION_PROMPT
 from .conflict_detector import ConflictDetector
 from .models import (
-    ChallengeResult,
-    RebuttalResult,
-    ValidationResult,
     DebateRound,
     DebateOutcome,
     DebateSession,
@@ -38,12 +35,25 @@ from .models import (
     AdversarialDeliberationResult,
     ConvergenceReason,
     DebateVerdict,
+    extension_record,
 )
 
 if TYPE_CHECKING:
     from ..agents.base_agent import BaseAgent
 
 logger = get_logger("deliberation_coordinator")
+
+
+def _adjusted_confidence(value: float, delta: float | Decimal) -> float:
+    """Keep decimal ties intact before the preference calculation."""
+    adjusted = Decimal(str(value)) + Decimal(str(delta))
+    return float(max(Decimal("0.1"), min(Decimal("1"), adjusted)))
+
+
+def _requirement_flag(hypothesis):
+    if "required" in hypothesis.metadata:
+        return {"required": hypothesis.metadata["required"]}
+    return {}
 
 
 @dataclass
@@ -65,6 +75,19 @@ class DeliberationResult:
     total_conflicts_resolved: int = 0
     final_extension: Optional[ExtensionResult] = None
     accepted_hypotheses: List[str] = field(default_factory=list)
+    conflict_votes: List[dict] = field(default_factory=list)
+    preferences: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return {
+            "rounds_completed": len(self.rounds),
+            "rounds": [asdict(r) for r in self.rounds],
+            "total_conflicts_detected": self.total_conflicts_detected,
+            "total_conflicts_resolved": self.total_conflicts_resolved,
+            "conflict_votes": self.conflict_votes,
+            "accepted_hypotheses": self.accepted_hypotheses,
+            "grounded_extension": extension_record(self.final_extension, self.preferences),
+        }
 
 
 class DeliberationCoordinator:
@@ -84,16 +107,21 @@ class DeliberationCoordinator:
         preference_config: Optional[PreferenceConfig] = None,
         max_rounds: int = 3,
         convergence_threshold: float = 0.9,
+        ensemble_samples: int = 5,
+        conflict_threshold: float = 0.7,
+        extension_config: Optional[GroundedExtensionConfig] = None,
     ):
         self.llm_client = llm_client
         self.preference_config = preference_config or PreferenceConfig()
+        if max_rounds < 1:
+            raise ValueError("At least one deliberation round is required")
         self.max_rounds = max_rounds
         self.convergence_threshold = convergence_threshold
 
-        self.conflict_detector = ConflictDetector(llm_client)
+        self.conflict_detector = ConflictDetector(llm_client, ensemble_samples, conflict_threshold)
         self.preference_calculator = PreferenceCalculator(self.preference_config)
         self.extension_solver = GroundedExtensionSolver(
-            preference_calculator=self.preference_calculator
+            config=extension_config, preference_calculator=self.preference_calculator
         )
 
     async def deliberate(
@@ -106,56 +134,96 @@ class DeliberationCoordinator:
             DeliberationResult containing the grounded extension and statistics.
         """
         result = DeliberationResult()
-        previous_extension_size = 0
+        previous_accepted = None
 
         for round_num in range(1, self.max_rounds + 1):
             logger.info(f"Starting deliberation round {round_num}")
 
-            # Step 1: Detect conflicts
-            conflicts = await self.conflict_detector.detect_conflicts(graph)
-            result.total_conflicts_detected += len(conflicts)
-            logger.info(f"Round {round_num}: Detected {len(conflicts)} conflicts")
+            initial = {h.id for h in graph.get_hypotheses()}
+            conflicts = await self._collect_conflicts(graph, result, round_num)
 
-            # Step 2: Add conflict edges to graph
-            self.conflict_detector.add_conflict_edges(graph, conflicts)
-
-            # Step 3: Build AAF from graph
-            aaf = self._build_aaf(graph)
-            logger.info(f"Round {round_num}: Built AAF with {aaf.argument_count} arguments, {aaf.attack_count} attacks")
-
-            # Step 4: Attempt to resolve conflicts via LLM
+            # Attempt to resolve conflicts via LLM
             round_result = await self._resolve_conflicts(graph, conflicts, round_num)
             result.rounds.append(round_result)
-            result.total_conflicts_resolved += round_result.conflicts_resolved
 
-            # Step 5: Recompute AAF after modifications
+            # Even the last allowed round must check new hypotheses before admission.
+            revised = {h.id for h in graph.get_hypotheses()} - initial
+            if revised:
+                conflicts.extend(await self._collect_conflicts(graph, result, round_num, revised))
             aaf = self._build_aaf(graph)
-
-            # Step 6: Compute grounded extension
             extension = self.extension_solver.compute(aaf)
-            result.final_extension = extension
             logger.info(
                 f"Round {round_num}: Grounded extension has {len(extension.accepted)} accepted arguments"
             )
 
+            round_result.conflicts_resolved = self._count_resolved(conflicts, extension)
+            result.total_conflicts_resolved += round_result.conflicts_resolved
             # Check convergence
-            if len(extension.accepted) == previous_extension_size:
+            if extension.accepted == previous_accepted:
                 logger.info(f"Converged after round {round_num}")
                 break
 
-            previous_extension_size = len(extension.accepted)
+            previous_accepted = extension.accepted
 
             # Check if most hypotheses are decided
-            decided_ratio = (len(extension.accepted) + len(extension.rejected)) / aaf.argument_count
+            decided_ratio = (len(extension.accepted) + len(extension.rejected)) / max(aaf.argument_count, 1)
             if decided_ratio >= self.convergence_threshold:
                 logger.info(f"Reached convergence threshold ({decided_ratio:.2%} decided)")
                 break
 
-        # Extract accepted hypothesis IDs
-        if result.final_extension:
-            result.accepted_hypotheses = list(result.final_extension.accepted)
+        self._record_decision(result, aaf, extension)
 
         return result
+
+    async def _collect_conflicts(self, graph, result, round_num, revised=None):
+        conflicts = await self.conflict_detector.detect_conflicts(graph, involving=revised)
+        result.conflict_votes.extend({"round": round_num, **v} for v in self.conflict_detector.last_votes)
+        result.total_conflicts_detected += len(conflicts)
+        self.conflict_detector.add_conflict_edges(graph, conflicts)
+        return conflicts
+
+    @staticmethod
+    def _count_resolved(conflicts, extension):
+        count = 0
+        for conflict in conflicts:
+            pair = {"arg_" + conflict.hypothesis_a_id, "arg_" + conflict.hypothesis_b_id}
+            if pair & extension.accepted and pair & extension.rejected:
+                count += 1
+        return count
+
+    def _record_decision(self, result, aaf, final_extension):
+        result.final_extension = final_extension
+        result.accepted_hypotheses = sorted(final_extension.accepted)
+        result.preferences = self._preferences(aaf, final_extension)
+
+    def _preferences(self, aaf, final_extension):
+        return {
+            "alpha": self.preference_config.alpha,
+            "beta": self.preference_config.beta,
+            "use_preference_filtering": self.extension_solver.config.use_preference_filtering,
+            "max_iterations": self.extension_solver.config.max_iterations,
+            "arguments": {
+                key: {"hypothesis": arg.hypothesis_id, "confidence": arg.confidence,
+                      "support": arg.support_degree, "preference": arg.preference,
+                      "attackers": sorted(final_extension.get_attackers(key))}
+                for key, arg in aaf.arguments.items()
+            },
+        }
+
+    @classmethod
+    def recompute_decision(cls, graph: EvidenceGraph, preferences: dict) -> dict:
+        """Recompute a persisted decision locally without a model or new votes."""
+        coordinator = cls(
+            None,
+            preference_config=PreferenceConfig(alpha=preferences["alpha"], beta=preferences["beta"]),
+            extension_config=GroundedExtensionConfig(
+                use_preference_filtering=preferences["use_preference_filtering"],
+                max_iterations=preferences["max_iterations"],
+            ),
+        )
+        aaf = coordinator._build_aaf(graph)
+        result = coordinator.extension_solver.compute(aaf)
+        return extension_record(result, coordinator._preferences(aaf, result))
 
     def _build_aaf(self, graph: EvidenceGraph) -> ArgumentationFramework:
         """Build an AAF from the Evidence Graph."""
@@ -163,17 +231,14 @@ class DeliberationCoordinator:
 
         # Add arguments from hypotheses
         for hyp in graph.get_hypotheses():
-            support_degree = self.preference_calculator.calculate_support_degree(hyp, graph)
-
             arg = Argument(
                 id=f"arg_{hyp.id}",
                 hypothesis_id=hyp.id,
                 content=hyp.content,
                 confidence=hyp.confidence,
-                support_degree=support_degree,
             )
-            arg.preference = self.preference_calculator.calculate_argument_preference(arg)
             aaf.add_argument(arg)
+        self.preference_calculator.update_preferences(aaf, graph)
 
         # Add attacks from DEBATE edges
         for edge in graph.get_edges_by_type(EdgeType.DEBATE):
@@ -210,7 +275,7 @@ class DeliberationCoordinator:
                 if resolution.get("resolution") == "merge":
                     # Create merged hypothesis
                     merged_data = resolution.get("merged_hypothesis", {})
-                    if merged_data.get("content"):
+                    if merged_data and merged_data.get("content") and 0 <= float(merged_data.get("confidence", 0.6)) <= 1:
                         category = self._infer_category(graph, conflict)
                         new_node = EvidenceNode.create_hypothesis(
                             content=merged_data["content"],
@@ -224,20 +289,12 @@ class DeliberationCoordinator:
                         )
                         graph.add_node(new_node)
 
-                        # Add reasoning node
-                        reasoning = EvidenceNode.create_reasoning(
-                            content=resolution.get("reasoning", "Merged conflicting hypotheses"),
-                            metadata={"conflict": conflict.__dict__},
+                        reasoning, _ = graph.create_deliberation_link(
+                            [conflict.hypothesis_a_id, conflict.hypothesis_b_id],
+                            resolution.get("reasoning", "Merged conflicting hypotheses"), "merge",
+                            metadata={"round": round_number},
                         )
-                        graph.add_node(reasoning)
-
-                        # Link reasoning to merged hypothesis
-                        mod_edge = EvidenceEdge.create(
-                            edge_type=EdgeType.MODIFICATION,
-                            source_id=reasoning.id,
-                            target_id=new_node.id,
-                        )
-                        graph.add_edge(mod_edge)
+                        graph.create_modification_link(reasoning.id, new_node.id, "merge_result")
 
                         merged += 1
                         new_hyps += 1
@@ -252,23 +309,40 @@ class DeliberationCoordinator:
                     loser = graph.get_node(loser_id)
 
                     if winner:
-                        graph.update_node(winner_id, confidence=min(1.0, winner.confidence + 0.1))
+                        graph.update_node(winner_id, confidence=_adjusted_confidence(winner.confidence, 0.1))
                         modified += 1
                     if loser:
-                        graph.update_node(loser_id, confidence=max(0.1, loser.confidence - 0.2))
+                        graph.update_node(loser_id, confidence=_adjusted_confidence(loser.confidence, -0.2))
                         modified += 1
 
                     resolved += 1
 
-                # Apply any explicit modifications
+                # Preserve the original evidence path when the model revises a claim.
                 for mod in resolution.get("modifications", []):
                     target_id = mod.get("target_hypothesis_id")
-                    if target_id and graph.has_node(target_id):
-                        if mod.get("new_confidence"):
-                            graph.update_node(target_id, confidence=float(mod["new_confidence"]))
-                        if mod.get("new_content"):
-                            graph.update_node(target_id, content=mod["new_content"])
-                        modified += 1
+                    parents = [conflict.hypothesis_a_id, conflict.hypothesis_b_id]
+                    if target_id not in parents:
+                        continue
+                    target = graph.get_node(target_id)
+                    confidence = float(mod.get("new_confidence", target.confidence))
+                    if not 0 <= confidence <= 1:
+                        continue
+                    if mod.get("new_content") and mod["new_content"] != target.content:
+                        revised = EvidenceNode.create_hypothesis(
+                            mod["new_content"], target.source, target.category, confidence,
+                            metadata={"refined_from": target_id, "round": round_number,
+                                      **_requirement_flag(target)},
+                        )
+                        graph.add_node(revised)
+                        reasoning, _ = graph.create_deliberation_link(
+                            parents, resolution.get("reasoning", "Refinement"), "refinement",
+                            metadata={"round": round_number},
+                        )
+                        graph.create_modification_link(reasoning.id, revised.id)
+                        new_hyps += 1
+                    elif "new_confidence" in mod:
+                        graph.update_node(target_id, confidence=confidence)
+                    modified += 1
 
             except Exception as e:
                 logger.warning(f"Failed to resolve conflict: {e}")
@@ -353,7 +427,7 @@ class DeliberationCoordinator:
         """Create conclusion nodes for accepted hypotheses."""
         conclusions = []
 
-        for arg_id in extension_result.accepted:
+        for arg_id in sorted(extension_result.accepted):
             # arg_id is "arg_hyp_xxx", extract hypothesis id
             hyp_id = arg_id.replace("arg_", "", 1)
             hyp = graph.get_node(hyp_id)
@@ -368,6 +442,8 @@ class DeliberationCoordinator:
                 metadata={
                     "source_hypothesis": hyp_id,
                     "source_agent": hyp.source.value,
+                    **_requirement_flag(hyp),
+                    "deliberation_trace": graph.get_deliberation_trace(hyp_id),
                 },
             )
             graph.add_node(conclusion)
@@ -420,12 +496,18 @@ class AdversarialCoordinator(DeliberationCoordinator):
         debate_config: Optional[DebateConfig] = None,
         max_rounds: int = 3,
         convergence_threshold: float = 0.9,
+        ensemble_samples: int = 5,
+        conflict_threshold: float = 0.7,
+        extension_config: Optional[GroundedExtensionConfig] = None,
     ):
         super().__init__(
             llm_client=llm_client,
             preference_config=preference_config,
             max_rounds=max_rounds,
             convergence_threshold=convergence_threshold,
+            ensemble_samples=ensemble_samples,
+            conflict_threshold=conflict_threshold,
+            extension_config=extension_config,
         )
         self.agents = agents or {}
         self.debate_config = debate_config or DebateConfig()
@@ -440,18 +522,14 @@ class AdversarialCoordinator(DeliberationCoordinator):
     ) -> AdversarialDeliberationResult:
         """Run the complete adversarial deliberation process."""
         result = AdversarialDeliberationResult()
-        previous_extension_size = 0
+        previous_accepted = None
 
         for round_num in range(1, self.max_rounds + 1):
             logger.info(f"Starting adversarial deliberation round {round_num}")
+            result.rounds_completed = round_num
 
-            # Step 1: Detect conflicts
-            conflicts = await self.conflict_detector.detect_conflicts(graph)
-            result.total_conflicts_detected += len(conflicts)
-            logger.info(f"Round {round_num}: Detected {len(conflicts)} conflicts")
-
-            # Step 2: Add conflict edges to graph
-            self.conflict_detector.add_conflict_edges(graph, conflicts)
+            initial = {h.id for h in graph.get_hypotheses()}
+            conflicts = await self._collect_conflicts(graph, result, round_num)
 
             # Step 3: Run adversarial debates for each conflict
             debated_hypothesis_ids: Set[str] = set()
@@ -460,16 +538,13 @@ class AdversarialCoordinator(DeliberationCoordinator):
                 result.debates.extend(debates)
                 result.total_debates_conducted += len(debates)
 
-                # Collect debated hypothesis IDs and count resolved
+                # The grounded extension, not the debate outcome, determines resolution.
                 for debate in debates:
                     debated_hypothesis_ids.add(debate.hypothesis_a_id)
                     debated_hypothesis_ids.add(debate.hypothesis_b_id)
-                    if debate.outcome and debate.outcome.convergence_reason != ConvergenceReason.MAX_ROUNDS:
-                        result.total_conflicts_resolved += 1
             else:
                 # Fallback to original resolution if no agents
-                round_result = await self._resolve_conflicts(graph, conflicts, round_num)
-                result.total_conflicts_resolved += round_result.conflicts_resolved
+                await self._resolve_conflicts(graph, conflicts, round_num)
 
             # Step 4: Run cross-validation if enabled (only for debated hypotheses)
             if self.debate_config.enable_cross_validation and self.agents:
@@ -477,32 +552,31 @@ class AdversarialCoordinator(DeliberationCoordinator):
                     graph, round_num, debated_hypothesis_ids if debated_hypothesis_ids else None
                 )
                 result.cross_validations.append(cv_round)
-                result.total_reasoning_nodes_created += len(cv_round.reasoning_node_ids)
 
-            # Step 5: Build AAF and compute extension
+            # Even the last allowed round must check new hypotheses before admission.
+            revised = {h.id for h in graph.get_hypotheses()} - initial
+            if revised:
+                conflicts.extend(await self._collect_conflicts(graph, result, round_num, revised))
             aaf = self._build_aaf(graph)
             extension = self.extension_solver.compute(aaf)
             logger.info(
                 f"Round {round_num}: Grounded extension has {len(extension.accepted)} accepted arguments"
             )
 
+            result.total_conflicts_resolved += self._count_resolved(conflicts, extension)
             # Check convergence
-            if len(extension.accepted) == previous_extension_size:
+            if extension.accepted == previous_accepted:
                 logger.info(f"Converged after round {round_num}")
                 break
 
-            previous_extension_size = len(extension.accepted)
+            previous_accepted = extension.accepted
 
             decided_ratio = (len(extension.accepted) + len(extension.rejected)) / max(aaf.argument_count, 1)
             if decided_ratio >= self.convergence_threshold:
                 logger.info(f"Reached convergence threshold ({decided_ratio:.2%} decided)")
                 break
 
-        # Extract accepted hypotheses
-        aaf = self._build_aaf(graph)
-        final_extension = self.extension_solver.compute(aaf)
-        result.accepted_hypotheses = list(final_extension.accepted)
-
+        self._record_decision(result, aaf, extension)
         # Count reasoning nodes
         result.total_reasoning_nodes_created = len(graph.get_reasoning_nodes())
 
@@ -601,37 +675,12 @@ class AdversarialCoordinator(DeliberationCoordinator):
                 )
                 break
 
-            # Create REASONING node for challenge with INPUT edges
-            challenge_reasoning, _ = graph.create_deliberation_link(
-                hypothesis_ids=[session.hypothesis_a_id, session.hypothesis_b_id],
-                reasoning_content=f"Challenge from {antagonist_agent.agent_name}: {challenge.challenge_content}",
-                link_type="challenge",
-                metadata={
-                    "round": round_num,
-                    "challenge_type": challenge.challenge_type.value,
-                    "severity": challenge.severity,
-                },
-            )
-
-            # Step 2: Protagonist rebuts the challenge
+            # The session holds the full audit log. Only a real revision creates a
+            # reasoning node, with both conflicting hypotheses as its inputs.
             rebuttal = await protagonist_agent.rebut_challenge(hyp_a, challenge, graph)
-
-            rebuttal_reasoning = None
             if rebuttal:
-                # Create REASONING node for rebuttal
-                rebuttal_reasoning, _ = graph.create_deliberation_link(
-                    hypothesis_ids=[session.hypothesis_a_id],
-                    reasoning_content=f"Rebuttal from {protagonist_agent.agent_name}: {rebuttal.rebuttal_content}",
-                    link_type="rebuttal",
-                    metadata={
-                        "round": round_num,
-                        "accepts_modification": rebuttal.accepts_modification,
-                        "confidence_adjustment": rebuttal.confidence_adjustment,
-                    },
-                )
-
                 # Apply confidence adjustment
-                current_conf_a = max(0.1, min(1.0, current_conf_a + rebuttal.confidence_adjustment))
+                current_conf_a = _adjusted_confidence(current_conf_a, rebuttal.confidence_adjustment)
                 graph.update_node(hyp_a.id, confidence=current_conf_a)
 
                 # If defender accepts modification, create refined hypothesis
@@ -643,12 +692,16 @@ class AdversarialCoordinator(DeliberationCoordinator):
                         confidence=current_conf_a,
                         metadata={
                             "refined_from": hyp_a.id,
+                            **_requirement_flag(hyp_a),
                             "debate_round": round_num,
                         },
                     )
                     graph.add_node(refined_hyp)
 
-                    # Create MODIFICATION edge
+                    rebuttal_reasoning, _ = graph.create_deliberation_link(
+                        [hyp_a.id, hyp_b.id], rebuttal.rebuttal_content, "refinement",
+                        {"round": round_num, "conflict_id": session.conflict_id},
+                    )
                     graph.create_modification_link(
                         reasoning_id=rebuttal_reasoning.id,
                         target_hypothesis_id=refined_hyp.id,
@@ -661,7 +714,6 @@ class AdversarialCoordinator(DeliberationCoordinator):
                         challenge=challenge,
                         rebuttal=rebuttal,
                         refinement=refined_hyp,
-                        challenge_reasoning_node_id=challenge_reasoning.id,
                         rebuttal_reasoning_node_id=rebuttal_reasoning.id,
                     )
                     session.add_round(debate_round)
@@ -682,8 +734,6 @@ class AdversarialCoordinator(DeliberationCoordinator):
                 round_number=round_num,
                 challenge=challenge,
                 rebuttal=rebuttal,
-                challenge_reasoning_node_id=challenge_reasoning.id,
-                rebuttal_reasoning_node_id=rebuttal_reasoning.id if rebuttal_reasoning else None,
             )
             session.add_round(debate_round)
 
@@ -736,30 +786,6 @@ class AdversarialCoordinator(DeliberationCoordinator):
         if hyp_b:
             graph.update_node(hyp_b.id, confidence=outcome.confidence_b_final)
 
-        # Create outcome REASONING node
-        outcome_content = f"Debate outcome: {outcome.convergence_reason.value}"
-        if outcome.winner_hypothesis_id:
-            outcome_content += f". Winner: {outcome.winner_hypothesis_id}"
-
-        outcome_reasoning, _ = graph.create_deliberation_link(
-            hypothesis_ids=[session.hypothesis_a_id, session.hypothesis_b_id],
-            reasoning_content=outcome_content,
-            link_type="debate_outcome",
-            metadata={
-                "rounds_completed": outcome.rounds_completed,
-                "convergence_reason": outcome.convergence_reason.value,
-                "winner": outcome.winner_hypothesis_id,
-            },
-        )
-
-        # If there's a merged hypothesis, link it
-        if outcome.merged_hypothesis:
-            graph.create_modification_link(
-                reasoning_id=outcome_reasoning.id,
-                target_hypothesis_id=outcome.merged_hypothesis.id,
-                modification_type="merge_result",
-            )
-
     async def _run_cross_validation(
         self,
         graph: EvidenceGraph,
@@ -785,89 +811,38 @@ class AdversarialCoordinator(DeliberationCoordinator):
         else:
             hypotheses_to_validate = all_hypotheses
 
+        # Aggregate at the original confidence so agent order cannot affect clamping.
+        modifiers = defaultdict(list)
         for source_type, agent in self.agents.items():
-            # Get hypotheses from OTHER agents (using filtered list)
-            other_hypotheses = [h for h in hypotheses_to_validate if h.source != source_type]
-
-            if not other_hypotheses:
+            targets = [h for h in hypotheses_to_validate if h.source != source_type]
+            if not targets:
                 continue
+            eligible = {h.id for h in targets}
+            owned = {o.id for o in graph.get_observations() if o.source == source_type}
+            seen = set()
+            votes = await agent.cross_validate(targets, graph)
+            for vote in votes:
+                hid, refs = vote.hypothesis_id, vote.relevant_observations
+                if (vote.validator_source != source_type or not isinstance(hid, str)
+                        or hid not in eligible or hid in seen or not isinstance(refs, list)
+                        or not all(isinstance(key, str) and key in owned for key in refs)
+                        or not -0.3 <= vote.confidence_modifier <= 0.3):
+                    continue
+                if vote.confidence_modifier:
+                    expected = DebateVerdict.SUPPORT if vote.confidence_modifier > 0 else DebateVerdict.OPPOSE
+                    if not refs or vote.verdict != expected:
+                        continue
+                seen.add(hid)
+                cv_round.validations.append(vote)
+                modifiers[hid].append(Decimal(str(vote.confidence_modifier)))
+            cv_round.discarded_votes += len(votes) - len(seen)
+            if eligible - seen:
+                cv_round.unreviewed[source_type.value] = sorted(eligible - seen)
 
-            # Run cross-validation
-            validations = await agent.cross_validate(other_hypotheses, graph)
-
-            for validation in validations:
-                cv_round.validations.append(validation)
-
-                # Apply confidence modifier
-                hyp = graph.get_node(validation.hypothesis_id)
-                if hyp:
-                    new_conf = hyp.confidence + (
-                        validation.confidence_modifier * self.debate_config.cross_validation_weight
-                    )
-                    new_conf = max(0.1, min(1.0, new_conf))
-                    graph.update_node(hyp.id, confidence=new_conf)
-
-                    # Create REASONING node for validation
-                    reasoning, _ = graph.create_deliberation_link(
-                        hypothesis_ids=[validation.hypothesis_id],
-                        reasoning_content=f"Cross-validation by {agent.agent_name}: {validation.verdict.value} - {validation.reasoning}",
-                        link_type="cross_validation",
-                        metadata={
-                            "validator": validation.validator_source.value,
-                            "verdict": validation.verdict.value,
-                            "confidence_modifier": validation.confidence_modifier,
-                        },
-                    )
-                    cv_round.reasoning_node_ids.append(reasoning.id)
-
+        for hid, values in modifiers.items():
+            hyp = graph.get_node(hid)
+            delta = sum(values) * Decimal(str(self.debate_config.cross_validation_weight))
+            if delta:
+                graph.update_node(hid, confidence=_adjusted_confidence(hyp.confidence, delta))
         logger.info(f"Cross-validation round {round_number}: {len(cv_round.validations)} validations")
         return cv_round
-
-    def create_conclusions(
-        self,
-        graph: EvidenceGraph,
-        extension_result: ExtensionResult,
-    ) -> List[EvidenceNode]:
-        """Create conclusion nodes with proper VALIDATION edges and REASONING trace."""
-        conclusions = []
-
-        for arg_id in extension_result.accepted:
-            hyp_id = arg_id.replace("arg_", "", 1)
-            hyp = graph.get_node(hyp_id)
-
-            if not hyp:
-                continue
-
-            # Create conclusion
-            conclusion = EvidenceNode.create_conclusion(
-                content=hyp.content,
-                category=hyp.category,
-                confidence=hyp.confidence,
-                metadata={
-                    "source_hypothesis": hyp_id,
-                    "source_agent": hyp.source.value,
-                    "deliberation_trace": graph.get_deliberation_trace(hyp_id),
-                },
-            )
-            graph.add_node(conclusion)
-
-            # Create REASONING node for acceptance
-            acceptance_reasoning, _ = graph.create_deliberation_link(
-                hypothesis_ids=[hyp_id],
-                reasoning_content=f"Hypothesis accepted into grounded extension with confidence {hyp.confidence:.2f}",
-                link_type="acceptance",
-                metadata={"final_confidence": hyp.confidence},
-            )
-
-            # Create VALIDATION edge
-            validation_edge = EvidenceEdge.create(
-                edge_type=EdgeType.VALIDATION,
-                source_id=hyp_id,
-                target_id=conclusion.id,
-            )
-            graph.add_edge(validation_edge)
-
-            conclusions.append(conclusion)
-
-        logger.info(f"Created {len(conclusions)} conclusion nodes with reasoning traces")
-        return conclusions

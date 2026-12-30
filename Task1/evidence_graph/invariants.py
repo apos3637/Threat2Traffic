@@ -3,6 +3,7 @@
 from typing import List, Tuple
 from dataclasses import dataclass
 from enum import Enum
+from graphlib import TopologicalSorter, CycleError
 
 from .models import NodeType, EdgeType, EvidenceNode, EvidenceEdge
 from .graph import EvidenceGraph
@@ -15,6 +16,8 @@ class InvariantViolationType(str, Enum):
     OBSERVATION_MODIFIED = "observation_modified"
     HYPOTHESIS_NO_SUPPORT = "hypothesis_no_support"
     CONCLUSION_NO_VALIDATION = "conclusion_no_validation"
+    INCOMPLETE_REASONING = "incomplete_reasoning"
+    INVALID_VALIDATION = "invalid_validation"
     CYCLE_DETECTED = "cycle_detected"
 
 
@@ -28,18 +31,7 @@ class InvariantViolation:
 
 
 class GraphInvariantChecker:
-    """Checks construction invariants for Evidence Graph.
-
-    Invariants (from paper):
-    1. Observations are immutable (no incoming MODIFICATION edges)
-    2. SUPPORTS edges: observation -> hypothesis only
-    3. DEBATE edges: hypothesis <-> hypothesis only
-    4. INPUT edges: hypothesis -> reasoning only
-    5. MODIFICATION edges: reasoning -> hypothesis only
-    6. VALIDATION edges: hypothesis -> conclusion only
-    7. Every hypothesis should have at least one supporting observation
-    8. Every conclusion should have a validation edge from an accepted hypothesis
-    """
+    """Validate evidence types, grounded hypotheses, revisions and final decisions."""
 
     # Valid edge patterns: (source_type, target_type) for each edge_type
     VALID_EDGE_PATTERNS = {
@@ -53,13 +45,14 @@ class GraphInvariantChecker:
     def __init__(self, graph: EvidenceGraph):
         self.graph = graph
 
-    def check_all(self) -> List[InvariantViolation]:
-        """Run all invariant checks."""
+    def check_all(self, *, accepted: set[str] | None = None) -> List[InvariantViolation]:
+        """Pass accepted hypothesis IDs when validating a completed graph."""
         violations = []
         violations.extend(self.check_edge_type_constraints())
         violations.extend(self.check_observation_immutability())
         violations.extend(self.check_hypothesis_support())
-        violations.extend(self.check_conclusion_validation())
+        violations.extend(self.check_reasoning_completeness())
+        violations.extend(self.check_conclusion_validation(accepted))
         return violations
 
     def check_edge_type_constraints(self) -> List[InvariantViolation]:
@@ -98,57 +91,76 @@ class GraphInvariantChecker:
         return violations
 
     def check_observation_immutability(self) -> List[InvariantViolation]:
-        """Check that observations have no incoming MODIFICATION edges."""
-        violations = []
-
-        for obs in self.graph.get_observations():
-            incoming = self.graph.get_incoming_edges(obs.id)
-            for edge in incoming:
-                if edge.edge_type == EdgeType.MODIFICATION:
-                    violations.append(InvariantViolation(
-                        violation_type=InvariantViolationType.OBSERVATION_MODIFIED,
-                        description=f"Observation {obs.id} has incoming MODIFICATION edge {edge.id}",
-                        node_id=obs.id,
-                        edge_id=edge.id,
-                    ))
-
-        return violations
+        """No incoming edges are allowed on an observation."""
+        return [
+            InvariantViolation(InvariantViolationType.OBSERVATION_MODIFIED,
+                               f"Observation {obs.id} has incoming edges", node_id=obs.id)
+            for obs in self.graph.get_observations() if self.graph.get_incoming_edges(obs.id)
+        ]
 
     def check_hypothesis_support(self) -> List[InvariantViolation]:
-        """Check that every hypothesis has at least one supporting observation.
-
-        Note: This is a soft invariant - hypotheses may be created during
-        deliberation before evidence is linked.
-        """
+        """Every derivation must end at observations. Debate cycles are legitimate."""
         violations = []
-
+        derivations = TopologicalSorter()
         for hyp in self.graph.get_hypotheses():
-            supporting = self.graph.get_supporting_observations(hyp.id)
-            if len(supporting) == 0:
+            incoming = self.graph.get_incoming_edges(hyp.id)
+            if not any(e.edge_type in (EdgeType.SUPPORTS, EdgeType.MODIFICATION) for e in incoming):
                 violations.append(InvariantViolation(
-                    violation_type=InvariantViolationType.HYPOTHESIS_NO_SUPPORT,
-                    description=f"Hypothesis {hyp.id} has no supporting observations",
-                    node_id=hyp.id,
+                    InvariantViolationType.HYPOTHESIS_NO_SUPPORT,
+                    f"Hypothesis {hyp.id} has neither support nor a revision", node_id=hyp.id,
                 ))
-
+            for edge in incoming:
+                if edge.edge_type == EdgeType.MODIFICATION:
+                    parents = self.graph.get_input_hypotheses_for_reasoning(edge.source_id)
+                    derivations.add(hyp.id, *(p.id for p in parents))
+        try:
+            derivations.prepare()
+        except CycleError as exc:
+            violations.append(InvariantViolation(InvariantViolationType.CYCLE_DETECTED,
+                                                 f"Cyclic revision chain {exc.args[1]}"))
         return violations
 
-    def check_conclusion_validation(self) -> List[InvariantViolation]:
-        """Check that every conclusion has a validation edge."""
+    def check_reasoning_completeness(self) -> List[InvariantViolation]:
         violations = []
-
-        for conclusion in self.graph.get_conclusions():
-            incoming = self.graph.get_incoming_edges(conclusion.id)
-            has_validation = any(
-                e.edge_type == EdgeType.VALIDATION for e in incoming
-            )
-            if not has_validation:
+        for node in self.graph.get_reasoning_nodes():
+            inputs = {h.id for h in self.graph.get_input_hypotheses_for_reasoning(node.id)}
+            outputs = self.graph.get_modified_hypotheses_from_reasoning(node.id)
+            if len(inputs) < 2 or len(outputs) != 1:
                 violations.append(InvariantViolation(
-                    violation_type=InvariantViolationType.CONCLUSION_NO_VALIDATION,
-                    description=f"Conclusion {conclusion.id} has no VALIDATION edge",
-                    node_id=conclusion.id,
+                    InvariantViolationType.INCOMPLETE_REASONING,
+                    f"{node.id} requires distinct inputs from at least two hypotheses and one revision",
+                    node_id=node.id,
                 ))
+        return violations
 
+    def check_conclusion_validation(self, accepted: set[str] | None = None) -> List[InvariantViolation]:
+        """One validation per accepted hypothesis and one faithful conclusion per validation."""
+        violations = []
+        validated = set()
+        for con in self.graph.get_conclusions():
+            edges = [e for e in self.graph.get_incoming_edges(con.id) if e.edge_type == EdgeType.VALIDATION]
+            if len(edges) != 1:
+                violations.append(InvariantViolation(
+                    InvariantViolationType.CONCLUSION_NO_VALIDATION,
+                    f"Conclusion {con.id} must have exactly one validation", node_id=con.id,
+                ))
+                continue
+            hid = edges[0].source_id
+            hyp = self.graph.get_node(hid)
+            if (hid in validated or con.metadata.get("source_hypothesis", hid) != hid
+                    or con.metadata.get("required") != hyp.metadata.get("required")
+                    or con.metadata.get("source_agent", hyp.source.value) != hyp.source.value
+                    or (con.category, con.content, con.confidence) != (hyp.category, hyp.content, hyp.confidence)):
+                violations.append(InvariantViolation(
+                    InvariantViolationType.INVALID_VALIDATION,
+                    f"Duplicate or inconsistent conclusion for {hid}", node_id=con.id,
+                ))
+            validated.add(hid)
+        if accepted is not None and validated != accepted:
+            violations.append(InvariantViolation(
+                InvariantViolationType.INVALID_VALIDATION,
+                "Validation edges differ from the grounded extension",
+            ))
         return violations
 
     def is_valid(self) -> bool:

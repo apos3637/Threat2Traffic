@@ -1,0 +1,36 @@
+# Local tools and Python caches
+.DS_Store
+.venv/
+__pycache__/
+.pytest_cache/
+.tools/
+
+# Secrets and machine-specific profiles
+.env
+.env.*
+!.env.example
+Task2/profiles/*.local.yaml
+*.pem
+*.p12
+*.key
+*.tfvars
+*.tfvars.json
+.terraformrc
+.terraform.d/
+
+# Reports, working directories and packet captures
+/logs/
+/output/
+Task1/logs/
+Task1/output/
+Task2/output/
+*.log
+*.qcow2
+*.img
+*.pcap
+*.pcapng
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+lab.plan

@@ -1,0 +1,16 @@
+# qemu-check inspects this image. Relative paths start at the profile directory.
+# iac --apply always boots a temporary overlay on the pinned image in .tools/.
+image: ../../.tools/ubuntu-24.04-minimal-cloudimg-arm64.img
+image_format: qcow2
+os_family: linux
+architecture: arm64
+machine: virt
+accelerator: hvf
+cpu: host
+# The planner may use less than these ceilings. Set them for your host.
+vcpus: 6
+memory_mb: 12288
+# disk_gib: 128  # iac defaults to a 128 GiB ceiling when omitted.
+# If set, qemu-check also requires the inspected disk to have exactly this size.
+network:
+  mode: none

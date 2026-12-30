@@ -4,10 +4,10 @@ import argparse
 import asyncio
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
-from typing import Optional
 
-from .config import Config, VTConfig, LLMConfig, AAFConfig, DeliberationConfig
+from .config import Config, AAFConfig, DeliberationConfig
 from .orchestrator import Stage1Orchestrator
 from .utils.logger import get_logger
 
@@ -19,24 +19,7 @@ def create_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m Task1.cli",
         description="Stage I: Dialectic Intent Arbitration - Extract malware environment requirements",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  # Basic usage
-  python -m Task1.cli 0ae6570d9e659ffd5efc1e3f9faca696bd12b66b8d125b1159aee9e5251a4d79
-
-  # Custom output directory
-  python -m Task1.cli <sha256> --output ./results
-
-  # Custom AAF parameters
-  python -m Task1.cli <sha256> --alpha 0.5 --beta 0.5
-
-  # Increase deliberation rounds
-  python -m Task1.cli <sha256> --deliberation-rounds 5
-
-  # Output only JSON
-  python -m Task1.cli <sha256> --json-only
-        """,
+        epilog="For the Codex CLI workflow, use python -m Task2.cli analyze.",
     )
 
     parser.add_argument(
@@ -54,29 +37,31 @@ Examples:
     parser.add_argument(
         "--alpha",
         type=float,
-        default=0.4,
-        help="AAF preference weight for confidence (default: 0.4)",
+        help=f"AAF confidence weight (default: AAF_ALPHA or {AAFConfig.alpha})",
     )
 
     parser.add_argument(
         "--beta",
         type=float,
-        default=0.6,
-        help="AAF preference weight for support (default: 0.6)",
+        help=f"AAF support weight (default: AAF_BETA or {AAFConfig.beta})",
     )
 
     parser.add_argument(
         "--deliberation-rounds",
         type=int,
-        default=3,
-        help="Maximum deliberation rounds (default: 3)",
+        help=f"Maximum rounds (default: DELIBERATION_ROUNDS or {DeliberationConfig.max_rounds})",
     )
 
     parser.add_argument(
         "--ensemble-samples",
         type=int,
-        default=3,
-        help="Ensemble samples for conflict detection (default: 3)",
+        help=f"Samples per hypothesis pair (default: ENSEMBLE_SAMPLES or {DeliberationConfig.ensemble_samples})",
+    )
+
+    parser.add_argument(
+        "--conflict-threshold",
+        type=float,
+        help=f"Required fraction of votes (default: CONFLICT_THRESHOLD or {DeliberationConfig.conflict_threshold})",
     )
 
     parser.add_argument(
@@ -113,30 +98,32 @@ async def run_analysis(args: argparse.Namespace) -> int:
             print(f"Error: Invalid SHA256 hash: {args.hash}", file=sys.stderr)
         return 1
 
-    # Load base config from environment
+    # Override only explicitly supplied settings, preserving other environment options.
     try:
         config = Config.from_env()
+        config.aaf = replace(
+            config.aaf,
+            alpha=args.alpha if args.alpha is not None else config.aaf.alpha,
+            beta=args.beta if args.beta is not None else config.aaf.beta,
+        )
+        overrides = {
+            "max_rounds": args.deliberation_rounds,
+            "ensemble_samples": args.ensemble_samples,
+            "conflict_threshold": args.conflict_threshold,
+        }
+        config.deliberation = replace(
+            config.deliberation, **{k: v for k, v in overrides.items() if v is not None}
+        )
+        if args.output:
+            config.output_dir = args.output
+            config.output_dir.mkdir(parents=True, exist_ok=True)
+        orchestrator = Stage1Orchestrator(config)
     except ValueError as e:
-        if not args.json_only:
+        if args.json_only:
+            print(json.dumps({"error": str(e)}))
+        else:
             print(f"Configuration error: {e}", file=sys.stderr)
         return 1
-
-    # Override with CLI arguments
-    config.aaf = AAFConfig(
-        alpha=args.alpha,
-        beta=args.beta,
-    )
-    config.deliberation = DeliberationConfig(
-        max_rounds=args.deliberation_rounds,
-        ensemble_samples=args.ensemble_samples,
-    )
-
-    if args.output:
-        config.output_dir = args.output
-        config.output_dir.mkdir(parents=True, exist_ok=True)
-
-    # Run analysis
-    orchestrator = Stage1Orchestrator(config)
 
     if not args.json_only:
         print(f"Analyzing sample: {args.hash}")

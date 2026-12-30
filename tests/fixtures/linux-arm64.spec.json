@@ -1,0 +1,13 @@
+{
+  "os_requirements": {
+    "family": "linux",
+    "architecture": "arm64"
+  },
+  "hardware_profile": {
+    "min_memory_mb": 8192,
+    "min_disk_mb": 65536
+  },
+  "network_constraints": {
+    "requires_internet": false
+  }
+}

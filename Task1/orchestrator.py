@@ -1,6 +1,7 @@
 """Stage I Orchestrator: Dialectic Intent Arbitration main entry point."""
 
 import asyncio
+import json
 import time
 from typing import Any, Dict, Optional
 from pathlib import Path
@@ -12,11 +13,14 @@ from .vt_client.parser import VTReportParser, ParsedVTReport
 from .utils.llm_client import LLMClient
 from .utils.logger import get_logger, get_task_logger
 from .evidence_graph.graph import EvidenceGraph
-from .evidence_graph.models import EvidenceNode, SourceType
-from .argumentation.preference import PreferenceCalculator, PreferenceConfig
-from .deliberation.coordinator import DeliberationCoordinator, AdversarialCoordinator, DebateConfig
-from .agents import StaticAnalysisAgent, BehaviorAnalysisAgent, ThreatIntelAgent
+from .evidence_graph.invariants import GraphInvariantChecker
 from .evidence_graph.models import SourceType
+from .argumentation.grounded_extension import GroundedExtensionConfig
+from .argumentation.preference import PreferenceConfig
+from .deliberation.coordinator import DeliberationCoordinator, AdversarialCoordinator, DebateConfig
+from .agents.static_agent import StaticAnalysisAgent
+from .agents.behavior_agent import BehaviorAnalysisAgent
+from .agents.threat_intel_agent import ThreatIntelAgent
 from .spec_extractor.extractor import SpecificationExtractor
 from .spec_extractor.mitre_mapper import MITREMapper
 from .spec_extractor.models import EnvironmentSpecification
@@ -36,10 +40,10 @@ class Stage1Orchestrator:
     6. Extract environment specification from conclusions
     """
 
-    def __init__(self, config: Optional[Config] = None):
+    def __init__(self, config: Optional[Config] = None, *, llm_client=None):
         self.config = config or get_config()
         self.vt_client = VTClient(self.config.vt)
-        self.llm_client = LLMClient(self.config.llm)
+        self.llm_client = llm_client or LLMClient(self.config.llm)
         self.parser = VTReportParser()
 
         # Initialize agents
@@ -60,6 +64,18 @@ class Stage1Orchestrator:
             beta=self.config.aaf.beta,
         )
 
+        coordinator_options = dict(
+            llm_client=self.llm_client,
+            preference_config=self.preference_config,
+            max_rounds=self.config.deliberation.max_rounds,
+            convergence_threshold=self.config.deliberation.convergence_threshold,
+            ensemble_samples=self.config.deliberation.ensemble_samples,
+            conflict_threshold=self.config.deliberation.conflict_threshold,
+            extension_config=GroundedExtensionConfig(
+                max_iterations=self.config.aaf.max_iterations,
+                use_preference_filtering=self.config.aaf.use_preference_filtering,
+            ),
+        )
         # Choose coordinator based on config
         if self.config.deliberation.use_adversarial_mode:
             debate_config = DebateConfig(
@@ -72,27 +88,19 @@ class Stage1Orchestrator:
                 min_conflict_severity=self.config.deliberation.min_conflict_severity,
             )
             self.deliberation_coordinator = AdversarialCoordinator(
-                llm_client=self.llm_client,
                 agents=self.agent_registry,
-                preference_config=self.preference_config,
                 debate_config=debate_config,
-                max_rounds=self.config.deliberation.max_rounds,
-                convergence_threshold=self.config.deliberation.convergence_threshold,
+                **coordinator_options,
             )
             logger.info("Using AdversarialCoordinator for dialectic deliberation")
         else:
-            self.deliberation_coordinator = DeliberationCoordinator(
-                llm_client=self.llm_client,
-                preference_config=self.preference_config,
-                max_rounds=self.config.deliberation.max_rounds,
-                convergence_threshold=self.config.deliberation.convergence_threshold,
-            )
+            self.deliberation_coordinator = DeliberationCoordinator(**coordinator_options)
             logger.info("Using basic DeliberationCoordinator")
 
         self.spec_extractor = SpecificationExtractor()
         self.mitre_mapper = MITREMapper()
 
-    async def analyze(self, sample_hash: str) -> EnvironmentSpecification:
+    async def analyze(self, sample_hash: str, *, training_report: Optional[dict] = None) -> EnvironmentSpecification:
         """Run complete Stage I analysis on a sample.
 
         Args:
@@ -107,9 +115,16 @@ class Stage1Orchestrator:
 
         try:
             # Step 1: Fetch VT report
-            task_logger.info("Step 1: Fetching VirusTotal report")
-            vt_report = await self._fetch_vt_report(sample_hash)
+            task_logger.info("Step 1: Reading VirusTotal report")
+            vt_report = training_report if training_report is not None else await self._fetch_vt_report(sample_hash)
             parsed_report = self.parser.parse(vt_report)
+            inputs = None
+            if training_report is not None:
+                from .vt_client.summary import agent_inputs, summarize
+                summary, observed = summarize(training_report)
+                if observed.sample_hash != sample_hash:
+                    raise ValueError("Training report hash mismatch")
+                inputs = agent_inputs(summary, observed)
             task_logger.info(f"VT report parsed: {len(parsed_report.behavior_info)} sandbox reports")
 
             # Step 2: Initialize Evidence Graph
@@ -118,11 +133,14 @@ class Stage1Orchestrator:
 
             # Step 3: Run parallel agent analysis
             task_logger.info("Step 3: Running agent analysis")
-            await self._run_agent_analysis(parsed_report, graph, task_logger)
+            await self._run_agent_analysis(parsed_report, graph, task_logger, inputs)
 
             # Step 4: Run deliberation
             task_logger.info("Step 4: Running adversarial deliberation")
             deliberation_result = await self.deliberation_coordinator.deliberate(graph)
+            extension = deliberation_result.final_extension
+            if extension is None:
+                raise ValueError("Task1 produced no grounded extension")
 
             # Log results based on coordinator type
             if self.config.deliberation.use_adversarial_mode:
@@ -139,25 +157,17 @@ class Stage1Orchestrator:
 
             # Step 5: Create conclusions from grounded extension
             task_logger.info("Step 5: Creating conclusions from grounded extension")
-            # Both coordinator types support create_conclusions
-            # We need to create an ExtensionResult-like object for AdversarialCoordinator
-            from .argumentation.models import ExtensionResult
-
-            if hasattr(deliberation_result, 'accepted_hypotheses') and deliberation_result.accepted_hypotheses:
-                # Create a mock ExtensionResult from accepted_hypotheses
-                extension = ExtensionResult(
-                    accepted=set(deliberation_result.accepted_hypotheses),
-                    rejected=set(),
-                    undecided=set(),
-                    iterations=0,
-                )
-                conclusions = self.deliberation_coordinator.create_conclusions(graph, extension)
-                task_logger.info(f"Created {len(conclusions)} conclusions")
-            elif hasattr(deliberation_result, 'final_extension') and deliberation_result.final_extension:
-                conclusions = self.deliberation_coordinator.create_conclusions(
-                    graph, deliberation_result.final_extension
-                )
-                task_logger.info(f"Created {len(conclusions)} conclusions")
+            conclusions = self.deliberation_coordinator.create_conclusions(graph, extension)
+            task_logger.info(f"Created {len(conclusions)} conclusions")
+            violations = GraphInvariantChecker(graph).check_all(
+                accepted={key.removeprefix("arg_") for key in extension.accepted}
+            )
+            if violations:
+                raise ValueError("Invalid evidence graph: " + ", ".join(
+                    sorted({v.violation_type.value for v in violations})
+                ))
+            if training_report is not None and not extension.accepted:
+                raise ValueError("Task1 reached no accepted training hypotheses")
 
             # Step 6: Extract MITRE mappings
             task_logger.info("Step 6: Extracting MITRE ATT&CK mappings")
@@ -175,7 +185,7 @@ class Stage1Orchestrator:
             # Handle different result types
             if hasattr(deliberation_result, 'debates'):
                 # AdversarialDeliberationResult
-                deliberation_rounds = len(deliberation_result.debates)
+                deliberation_rounds = deliberation_result.rounds_completed
             else:
                 # Basic DeliberationResult
                 deliberation_rounds = len(deliberation_result.rounds)
@@ -197,7 +207,13 @@ class Stage1Orchestrator:
             task_logger.info(f"Analysis complete in {spec.analysis_duration_seconds:.1f}s")
 
             # Save outputs
-            await self._save_outputs(sample_hash, spec, graph)
+            if training_report is not None:
+                (self.config.output_dir / "graph.json").write_text(graph.to_json())
+                (self.config.output_dir / "deliberation.json").write_text(
+                    json.dumps(deliberation_result.to_dict(), indent=2, default=str)
+                )
+            else:
+                await self._save_outputs(sample_hash, spec, graph, deliberation_result.to_dict())
 
             return spec
 
@@ -218,18 +234,22 @@ class Stage1Orchestrator:
         parsed_report: ParsedVTReport,
         graph: EvidenceGraph,
         task_logger,
+        training_inputs: Optional[tuple] = None,
     ) -> None:
         """Run all agents in parallel."""
         # Prepare input data for each agent
-        static_data = self.parser.extract_static_for_agent(parsed_report)
-        behavior_data = self.parser.extract_behavior_for_agent(parsed_report)
-        threat_intel_data = self.parser.extract_threat_intel_for_agent(parsed_report)
+        training = training_inputs is not None
+        static_data, behavior_data, threat_intel_data = training_inputs or (
+            self.parser.extract_static_for_agent(parsed_report),
+            self.parser.extract_behavior_for_agent(parsed_report),
+            self.parser.extract_threat_intel_for_agent(parsed_report),
+        )
 
         # Run agents in parallel
         results = await asyncio.gather(
-            self.static_agent.analyze(static_data, graph),
-            self.behavior_agent.analyze(behavior_data, graph),
-            self.threat_intel_agent.analyze(threat_intel_data, graph),
+            self.static_agent.analyze(static_data, graph, training=training),
+            self.behavior_agent.analyze(behavior_data, graph, training=training),
+            self.threat_intel_agent.analyze(threat_intel_data, graph, training=training),
             return_exceptions=True,
         )
 
@@ -241,8 +261,12 @@ class Stage1Orchestrator:
         ]):
             if isinstance(result, Exception):
                 task_logger.error(f"{agent_name} agent failed: {result}")
+                if training:
+                    raise RuntimeError(f"{agent_name} agent failed: {result}") from result
             else:
                 obs, hyps = result
+                if training and not obs:
+                    raise ValueError(f"{agent_name} agent returned no observations")
                 task_logger.info(f"{agent_name} agent: {len(obs)} observations, {len(hyps)} hypotheses")
 
     def _merge_mitre_mappings(
@@ -266,6 +290,7 @@ class Stage1Orchestrator:
         sample_hash: str,
         spec: EnvironmentSpecification,
         graph: EvidenceGraph,
+        deliberation: dict,
     ) -> None:
         """Save analysis outputs to files."""
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -281,6 +306,10 @@ class Stage1Orchestrator:
         with open(graph_path, 'w') as f:
             f.write(graph.to_json())
         logger.info(f"Saved evidence graph to {graph_path}")
+
+        deliberation_path = self.config.output_dir / f"{base_name}_deliberation.json"
+        deliberation_path.write_text(json.dumps(deliberation, indent=2, default=str))
+        logger.info(f"Saved deliberation to {deliberation_path}")
 
     async def _cleanup(self) -> None:
         """Clean up resources."""

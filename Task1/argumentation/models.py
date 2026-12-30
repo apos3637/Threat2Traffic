@@ -1,7 +1,7 @@
 """Dung's Abstract Argumentation Framework (AAF) data structures."""
 
 from dataclasses import dataclass, field
-from typing import Dict, FrozenSet, List, Optional, Set, Tuple
+from typing import Dict, List, Set
 from enum import Enum
 
 
@@ -38,7 +38,7 @@ class Attack:
     """An attack relation in the AAF.
 
     Corresponds to DEBATE edge in Evidence Graph.
-    In Dung's semantics: attacker defeats target if attacker has higher preference.
+    Preference filtering removes an attack only when its target is stronger.
     """
     attacker_id: str
     target_id: str
@@ -159,6 +159,14 @@ class ExtensionResult:
     rejected: Set[str]  # Arguments attacked by accepted
     undecided: Set[str]  # Neither accepted nor rejected
     iterations: int  # Number of iterations to converge
+    effective_attacks: List[Dict[str, str]] = field(default_factory=list)
+
+    def get_attackers(self, arg_id: str) -> Set[str]:
+        """Return the attackers actually considered by the solver."""
+        return {
+            attack["attacker_id"] for attack in self.effective_attacks
+            if attack["target_id"] == arg_id
+        }
 
     @property
     def is_complete(self) -> bool:

@@ -22,12 +22,49 @@ from ..deliberation.models import (
 )
 from ..utils.llm_client import LLMClient
 from ..utils.logger import get_logger
+from ..vt_client.summary import PROTOCOL_FIELDS
 from .prompts import (
     CHALLENGE_HYPOTHESIS_PROMPT,
     REBUTTAL_PROMPT,
     CROSS_VALIDATION_PROMPT,
     REFINEMENT_SYNTHESIS_PROMPT,
 )
+
+_PROTOCOL_EVIDENCE = ", ".join(f"{name.upper()} from {path}" for name, path in PROTOCOL_FIELDS.items())
+
+LAB_OBSERVATIONS = f"""Review the following sanitized VirusTotal summary for defensive
+training. Record only supplied report facts. Record OS and architecture separately
+when known. Preserve the reported architecture verbatim. Record each protocol with
+its positive observation count separately. Cite {_PROTOCOL_EVIDENCE} when present.
+The threat review may record Linux sandbox evidence and detection counts. Record
+positive files_written as file_system. Do not infer protocols from MITRE IDs.
+Never include endpoints or commands.
+Return JSON with observations, an array of objects with string fields content, category,
+evidence_type. evidence_type MUST be one exact dotted input key (e.g. architecture,
+gnu_linux_header, linux_sandbox, event_counts.files_written).
+Use categories os_version, os_architecture, network_protocol or file_system.
+Keep each observation under 25 words. Data follows.
+{{input_data}}"""
+
+LAB_HYPOTHESES = """Infer platform-independent requirements for isolated defensive
+training from these observations. Use one short hypothesis per supported OS,
+architecture or observed protocol. Preserve the exact architecture name when known.
+Only include protocols with a positive observation count. For observed file
+writes, include a separate file_system hypothesis about temporary writable space.
+Only propose a named software_dependency if explicitly identified by the evidence,
+with its exact name in double quotes.
+Do not guess sample dependencies from protocols. Leave infrastructure, images,
+service implementations and resource sizing to the deployment stage.
+Never request Internet access, commands, or endpoints.
+Return JSON with hypotheses, an array of objects with content, category (os_version,
+os_architecture, network_protocol, software_dependency or file_system), confidence
+(0 to 1), reasoning (a brief evidence citation) and supporting_observations
+(array of exact obs_... IDs).
+Only cite the observations that actually support each individual hypothesis. Do not
+group distinct protocols. Retain the literal protocol name in its hypothesis.
+For network_protocol and file_system only, add a boolean required. Use false
+for observed behavior alone. Use true only for an evidenced prerequisite.
+{observations}"""
 
 
 class BaseAgent(ABC):
@@ -54,6 +91,8 @@ class BaseAgent(ABC):
         self,
         input_data: Dict[str, Any],
         graph: EvidenceGraph,
+        *,
+        training: bool = False,
     ) -> Tuple[List[EvidenceNode], List[EvidenceNode]]:
         """Analyze input data and add evidence to the graph.
 
@@ -62,7 +101,7 @@ class BaseAgent(ABC):
         """
         self.logger.info("Starting analysis")
 
-        prompt = self.get_analysis_prompt().format(
+        prompt = (LAB_OBSERVATIONS if training else self.get_analysis_prompt()).format(
             input_data=json.dumps(input_data, indent=2, ensure_ascii=False)
         )
 
@@ -72,8 +111,8 @@ class BaseAgent(ABC):
                 {"role": "user", "content": prompt},
             ])
 
-            observations = self._extract_observations(result, graph)
-            hypotheses = await self._generate_hypotheses(result, observations, graph)
+            observations = self._extract_observations(result, graph, training_input=input_data if training else None)
+            hypotheses = await self._generate_hypotheses(result, observations, graph, training=training)
 
             self.logger.info(
                 f"Analysis complete: {len(observations)} observations, "
@@ -90,6 +129,7 @@ class BaseAgent(ABC):
         self,
         result: Dict[str, Any],
         graph: EvidenceGraph,
+        training_input: Optional[dict] = None,
     ) -> List[EvidenceNode]:
         """Extract observations from LLM analysis result."""
         observations = []
@@ -97,14 +137,20 @@ class BaseAgent(ABC):
         for obs_data in result.get("observations", []):
             category = self._parse_category(obs_data.get("category"))
 
+            metadata = {"raw_data": obs_data.get("raw_data"), "evidence_type": obs_data.get("evidence_type")}
+            if training_input is not None:
+                key = metadata["evidence_type"]
+                value = training_input
+                for part in (key or "").split("."):
+                    if not isinstance(value, dict) or part not in value:
+                        raise ValueError("Training observation lacks a valid input field reference")
+                    value = value[part]
+                metadata["raw_data"] = value
             node = EvidenceNode.create_observation(
                 content=obs_data.get("content", ""),
                 source=self.source_type,
                 category=category,
-                metadata={
-                    "raw_data": obs_data.get("raw_data"),
-                    "evidence_type": obs_data.get("evidence_type"),
-                },
+                metadata=metadata,
             )
 
             graph.add_node(node)
@@ -117,14 +163,16 @@ class BaseAgent(ABC):
         analysis_result: Dict[str, Any],
         observations: List[EvidenceNode],
         graph: EvidenceGraph,
+        *,
+        training: bool = False,
     ) -> List[EvidenceNode]:
         """Generate environment hypotheses based on observations."""
         obs_summary = "\n".join([
-            f"- [{obs.category.value if obs.category else 'general'}] {obs.content}"
+            f"- {obs.id} [{obs.category.value if obs.category else 'general'}] {obs.content}"
             for obs in observations
         ])
 
-        prompt = self.get_hypothesis_prompt().format(
+        prompt = (LAB_HYPOTHESES if training else self.get_hypothesis_prompt()).format(
             observations=obs_summary,
             analysis_summary=json.dumps(analysis_result, indent=2, ensure_ascii=False),
         )
@@ -138,51 +186,51 @@ class BaseAgent(ABC):
             hypotheses = []
             for hyp_data in result.get("hypotheses", []):
                 category = self._parse_category(hyp_data.get("category"))
-                confidence = float(hyp_data.get("confidence", 0.5))
+                confidence = self._parse_confidence(hyp_data.get("confidence", 0.5))
+                refs = hyp_data.get("supporting_observations", [])
+                if not isinstance(refs, list) or not all(isinstance(ref, str) for ref in refs):
+                    raise ValueError("Invalid supporting observations")
+                if training and (not refs or not set(refs) <= {o.id for o in observations}):
+                    raise ValueError("Training hypothesis must cite its supporting observation IDs")
+                # Legacy analysis prompts allow evidence categories as well as IDs.
+                support = [o for o in observations if o.id in refs or (
+                    not training and o.category and o.category.value in refs
+                )]
+                if not training and not refs:
+                    support = [o for o in observations if category and o.category == category]
+                if not category or not 0 <= confidence <= 1 or not support:
+                    if training:
+                        raise ValueError("Invalid training hypothesis category or confidence")
+                    self.logger.warning("Omitting hypothesis without a valid category, score or evidence")
+                    continue
+                metadata = {"reasoning": hyp_data.get("reasoning"),
+                            "supporting_observations": [o.id for o in support]}
+                if "required" in hyp_data and category in (
+                    ConstraintCategory.NETWORK_PROTOCOL, ConstraintCategory.FILE_SYSTEM
+                ):
+                    if type(hyp_data["required"]) is not bool:
+                        raise ValueError("Hypothesis required flag must be boolean")
+                    metadata["required"] = hyp_data["required"]
 
                 node = EvidenceNode.create_hypothesis(
                     content=hyp_data.get("content", ""),
                     source=self.source_type,
                     category=category,
                     confidence=confidence,
-                    metadata={
-                        "reasoning": hyp_data.get("reasoning"),
-                        "supporting_observations": hyp_data.get("supporting_observations", []),
-                    },
+                    metadata=metadata,
                 )
-
                 graph.add_node(node)
                 hypotheses.append(node)
-
-                # Link supporting observations
-                for obs in observations:
-                    if self._observation_supports_hypothesis(obs, hyp_data):
-                        edge = EvidenceEdge.create(
-                            edge_type=EdgeType.SUPPORTS,
-                            source_id=obs.id,
-                            target_id=node.id,
-                        )
-                        graph.add_edge(edge)
+                for obs in support:
+                    graph.add_edge(EvidenceEdge.create(EdgeType.SUPPORTS, obs.id, node.id))
 
             return hypotheses
 
         except Exception as e:
             self.logger.error(f"Hypothesis generation failed: {e}")
+            if training:
+                raise
             return []
-
-    def _observation_supports_hypothesis(
-        self,
-        observation: EvidenceNode,
-        hypothesis_data: Dict[str, Any],
-    ) -> bool:
-        """Check if an observation supports a hypothesis."""
-        supporting_ids = hypothesis_data.get("supporting_observations", [])
-        if observation.id in supporting_ids:
-            return True
-
-        # Category matching as fallback
-        hyp_category = self._parse_category(hypothesis_data.get("category"))
-        return observation.category == hyp_category
 
     def _parse_category(self, category_str: Optional[str]) -> Optional[ConstraintCategory]:
         """Parse category string to ConstraintCategory enum."""
@@ -477,7 +525,8 @@ class BaseAgent(ABC):
                     verdict = DebateVerdict.NEUTRAL
 
                 conf_mod = float(val_data.get("confidence_modifier", 0.0))
-                conf_mod = max(-0.3, min(0.3, conf_mod))
+                if not -0.3 <= conf_mod <= 0.3:
+                    continue
 
                 validations.append(ValidationResult(
                     validator_source=self.source_type,

@@ -1,7 +1,7 @@
 """Evidence Graph implementation."""
 
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
-from dataclasses import dataclass, field
+from copy import deepcopy
 from collections import defaultdict
 import json
 
@@ -22,7 +22,7 @@ class EvidenceGraph:
     The graph tracks:
     - Observations: immutable facts from VT analysis
     - Hypotheses: inferred environment constraints
-    - Reasoning: deliberation process records
+    - Reasoning: multi-hypothesis revisions or merges
     - Conclusions: accepted specifications after grounded extension
     """
 
@@ -48,7 +48,8 @@ class EvidenceGraph:
         if node.id in self._nodes:
             raise ValueError(f"Node {node.id} already exists")
 
-        self._nodes[node.id] = node
+        # Observations are immutable even if callers retain and mutate the input.
+        self._nodes[node.id] = deepcopy(node) if node.node_type == NodeType.OBSERVATION else node
         self._nodes_by_type[node.node_type].add(node.id)
 
         if node.node_type == NodeType.HYPOTHESIS and node.category:
@@ -58,7 +59,8 @@ class EvidenceGraph:
 
     def get_node(self, node_id: str) -> Optional[EvidenceNode]:
         """Get a node by ID."""
-        return self._nodes.get(node_id)
+        node = self._nodes.get(node_id)
+        return deepcopy(node) if node and node.node_type == NodeType.OBSERVATION else node
 
     def has_node(self, node_id: str) -> bool:
         """Check if node exists."""
@@ -70,6 +72,9 @@ class EvidenceGraph:
             return
 
         node = self._nodes[node_id]
+
+        if node.node_type == NodeType.OBSERVATION:
+            raise ValueError("Cannot remove an observation")
 
         # Remove connected edges
         edges_to_remove = self._outgoing[node_id] | self._incoming[node_id]
@@ -91,6 +96,8 @@ class EvidenceGraph:
             raise ValueError(f"Node {node_id} not found")
 
         node = self._nodes[node_id]
+        if node.node_type == NodeType.OBSERVATION:
+            raise ValueError("Cannot modify an observation")
         for key, value in kwargs.items():
             if hasattr(node, key):
                 setattr(node, key, value)
@@ -106,6 +113,9 @@ class EvidenceGraph:
             raise ValueError(f"Source node {edge.source_id} not found")
         if edge.target_id not in self._nodes:
             raise ValueError(f"Target node {edge.target_id} not found")
+
+        if self._nodes[edge.target_id].node_type == NodeType.OBSERVATION:
+            raise ValueError("Observations cannot have incoming edges")
 
         self._edges[edge.id] = edge
         self._outgoing[edge.source_id].add(edge.id)
@@ -144,13 +154,19 @@ class EvidenceGraph:
         self._incoming[edge.target_id].discard(edge_id)
         self._edges_by_type[edge.edge_type].discard(edge_id)
 
+        target = self._nodes[edge.target_id]
+        if target.node_type == NodeType.HYPOTHESIS:
+            if edge.edge_type == EdgeType.SUPPORTS:
+                target.support_count -= 1
+            elif edge.edge_type == EdgeType.DEBATE:
+                target.attack_count -= 1
         del self._edges[edge_id]
 
     # ===== Query Operations =====
 
     def get_nodes_by_type(self, node_type: NodeType) -> List[EvidenceNode]:
         """Get all nodes of a specific type."""
-        return [self._nodes[nid] for nid in self._nodes_by_type[node_type]]
+        return [self.get_node(nid) for nid in self._nodes_by_type[node_type]]
 
     def get_observations(self) -> List[EvidenceNode]:
         """Get all observation nodes."""
@@ -186,15 +202,20 @@ class EvidenceGraph:
         return [self._edges[eid] for eid in self._incoming.get(node_id, set())]
 
     def get_supporting_observations(self, hypothesis_id: str) -> List[EvidenceNode]:
-        """Get observations that support a hypothesis."""
-        observations = []
-        for edge_id in self._incoming.get(hypothesis_id, set()):
-            edge = self._edges[edge_id]
-            if edge.edge_type == EdgeType.SUPPORTS:
-                source_node = self._nodes.get(edge.source_id)
-                if source_node and source_node.node_type == NodeType.OBSERVATION:
-                    observations.append(source_node)
-        return observations
+        """Collect unique observation leaves, including the inputs of revisions."""
+        pending, seen, leaves = [hypothesis_id], set(), set()
+        while pending:
+            current = pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            for edge in self.get_incoming_edges(current):
+                if edge.edge_type == EdgeType.SUPPORTS:
+                    leaves.add(edge.source_id)
+                elif edge.edge_type == EdgeType.MODIFICATION:
+                    pending.extend(h.id for h in self.get_input_hypotheses_for_reasoning(edge.source_id))
+        # Preserve the original order of observations for serialized evidence paths.
+        return [self.get_node(key) for key in self._nodes if key in leaves]
 
     def get_attacking_hypotheses(self, hypothesis_id: str) -> List[EvidenceNode]:
         """Get hypotheses that attack a given hypothesis."""
@@ -287,7 +308,7 @@ class EvidenceGraph:
         """Create a REASONING node with INPUT edges from hypotheses.
 
         This is the primary method for creating proper deliberation traces.
-        Every deliberation action (challenge, rebuttal, merge) should use this.
+        Use only for a revision or merge. Other events stay in the deliberation log.
 
         Args:
             hypothesis_ids: List of hypothesis IDs that feed into this reasoning
@@ -309,7 +330,7 @@ class EvidenceGraph:
         self.add_node(reasoning)
 
         input_edges = []
-        for hyp_id in hypothesis_ids:
+        for hyp_id in dict.fromkeys(hypothesis_ids):
             if self.has_node(hyp_id):
                 edge = EvidenceEdge.create(
                     edge_type=EdgeType.INPUT,
@@ -496,6 +517,7 @@ class EvidenceGraph:
     def to_dict(self) -> Dict[str, Any]:
         """Serialize graph to dictionary."""
         return {
+            "schema_version": 2,
             "nodes": [
                 {
                     "id": n.id,
@@ -504,7 +526,7 @@ class EvidenceGraph:
                     "source": n.source.value,
                     "category": n.category.value if n.category else None,
                     "confidence": n.confidence,
-                    "metadata": n.metadata,
+                    "metadata": deepcopy(n.metadata),
                     "support_count": n.support_count,
                     "attack_count": n.attack_count,
                 }
@@ -542,8 +564,7 @@ class EvidenceGraph:
                 category=ConstraintCategory(node_data["category"]) if node_data.get("category") else None,
                 confidence=node_data.get("confidence", 1.0),
                 metadata=node_data.get("metadata", {}),
-                support_count=node_data.get("support_count", 0),
-                attack_count=node_data.get("attack_count", 0),
+                # add_edge rebuilds both counts from the serialized edges.
             )
             graph.add_node(node)
 

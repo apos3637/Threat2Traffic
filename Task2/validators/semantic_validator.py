@@ -1,14 +1,14 @@
 """Semantic validator (V_Φ) using terraform plan and custom rules."""
 
 import asyncio
-import tempfile
-import shutil
 import re
-import json
+import shutil
+import tempfile
 import time
 from pathlib import Path
 from typing import Optional, TYPE_CHECKING
 
+from Task2.iac.environment import redact_diagnostic
 from Task2.models import (
     ValidationResult,
     ValidationIssue,
@@ -16,11 +16,13 @@ from Task2.models import (
     ValidationSeverity,
 )
 
+from Task2.validators.syntax_validator import TerraformBundle, TerraformValidator
+
 if TYPE_CHECKING:
     from Task2.providers.base_provider import IaCProvider
 
 
-class SemanticValidator:
+class SemanticValidator(TerraformValidator):
     """Semantic validator using terraform plan and custom rules.
 
     This implements the V_Φ tier of validation, checking that the
@@ -28,19 +30,16 @@ class SemanticValidator:
     when applied.
     """
 
-    def __init__(self, terraform_path: str = "terraform"):
-        self.terraform_path = terraform_path
-
     async def validate(
         self,
-        hcl_code: str,
+        hcl_code: str | TerraformBundle,
         provider: Optional["IaCProvider"] = None,
         timeout: float = 180.0,
     ) -> ValidationResult:
         """Validate Terraform configuration semantically.
 
         Args:
-            hcl_code: The Terraform HCL code to validate
+            hcl_code: Native HCL source or a checked Terraform bundle
             provider: Optional provider for provider-specific checks
             timeout: Maximum time to wait for validation
 
@@ -50,46 +49,63 @@ class SemanticValidator:
         start_time = time.time()
         issues = []
 
-        # First run custom static checks
-        static_issues = self._run_static_checks(hcl_code, provider)
-        issues.extend(static_issues)
+        # The adapter has already checked the structure of JSON bundles.
+        bundle = isinstance(hcl_code, TerraformBundle)
+        if not bundle:
+            issues.extend(self._run_static_checks(hcl_code, provider))
 
         # Create temporary directory for Terraform files
         temp_dir = tempfile.mkdtemp(prefix="tf_plan_")
+        extra = {}
 
         try:
-            # Write main.tf
-            main_tf = Path(temp_dir) / "main.tf"
-            main_tf.write_text(hcl_code)
+            options = self._stage(hcl_code, Path(temp_dir), plan=True)
+            extra = options.get("terraform_env", {})
 
             # Run terraform init
             init_result = await self._run_command(
                 [self.terraform_path, "init", "-backend=false", "-input=false"],
                 cwd=temp_dir,
                 timeout=timeout / 3,
+                **options,
             )
 
             if init_result["returncode"] != 0:
+                diagnostic = redact_diagnostic(init_result["stderr"], extra)
                 issues.append(ValidationIssue(
                     tier=ValidationTier.SEMANTIC,
                     severity=ValidationSeverity.ERROR,
-                    message=f"terraform init failed: {init_result['stderr'][:500]}",
+                    message=f"terraform init failed: {diagnostic[:500]}",
                 ))
             else:
                 # Run terraform plan (dry-run)
+                cmd = [self.terraform_path, "plan", "-input=false", "-no-color"]
+                if bundle:
+                    cmd.append("-out=lab.plan")
                 plan_result = await self._run_command(
-                    [self.terraform_path, "plan", "-input=false", "-no-color"],
+                    cmd,
                     cwd=temp_dir,
                     timeout=timeout * 2 / 3,
+                    **options,
                 )
 
-                # Parse plan output
-                plan_issues = self._parse_plan_output(
-                    plan_result["stdout"],
-                    plan_result["stderr"],
-                    plan_result["returncode"],
-                )
-                issues.extend(plan_issues)
+                if not bundle:
+                    issues.extend(self._parse_plan_output(
+                        plan_result["stdout"], plan_result["stderr"], plan_result["returncode"],
+                    ))
+                elif plan_result["returncode"]:
+                    diagnostic = redact_diagnostic(plan_result["stderr"] or plan_result["stdout"], extra)
+                    raise ValueError(f"terraform plan failed: {diagnostic[:500]}")
+                else:
+                    # Inspect the actual plan, avoiding provider-specific text heuristics.
+                    shown = await self._run_command(
+                        [self.terraform_path, "show", "-json", "lab.plan"],
+                        cwd=temp_dir, timeout=timeout / 3, **options,
+                    )
+                    if shown["returncode"]:
+                        diagnostic = redact_diagnostic(shown["stderr"], extra)
+                        raise ValueError(f"terraform show failed: {diagnostic[:500]}")
+                    hcl_code.check_plan(shown["stdout"])
 
         except asyncio.TimeoutError:
             issues.append(ValidationIssue(
@@ -101,7 +117,7 @@ class SemanticValidator:
             issues.append(ValidationIssue(
                 tier=ValidationTier.SEMANTIC,
                 severity=ValidationSeverity.ERROR,
-                message=f"Validation failed: {str(e)}",
+                message=f"Validation failed: {redact_diagnostic(str(e), extra)}",
             ))
         finally:
             # Clean up temp directory
@@ -116,35 +132,6 @@ class SemanticValidator:
             issues=issues,
             duration_seconds=duration,
         )
-
-    async def _run_command(
-        self,
-        cmd: list,
-        cwd: str,
-        timeout: float,
-    ) -> dict:
-        """Run a command asynchronously."""
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                cwd=cwd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(),
-                timeout=timeout,
-            )
-
-            return {
-                "returncode": proc.returncode,
-                "stdout": stdout.decode("utf-8", errors="replace"),
-                "stderr": stderr.decode("utf-8", errors="replace"),
-            }
-        except asyncio.TimeoutError:
-            proc.kill()
-            raise
 
     def _run_static_checks(
         self,
@@ -170,8 +157,9 @@ class SemanticValidator:
                     suggestion="Use environment variables or a secrets manager",
                 ))
 
-        # Check for missing required blocks
-        if "provider " not in hcl_code:
+        # terraform_data uses Terraform's built-in provider.
+        resource_types = re.findall(r'^\s*resource\s+"([^"]+)"', hcl_code, re.MULTILINE)
+        if "provider " not in hcl_code and set(resource_types) != {"terraform_data"}:
             issues.append(ValidationIssue(
                 tier=ValidationTier.SEMANTIC,
                 severity=ValidationSeverity.ERROR,
@@ -241,17 +229,3 @@ class SemanticValidator:
             ))
 
         return issues
-
-    @staticmethod
-    def is_available() -> bool:
-        """Check if terraform is available on the system."""
-        import subprocess
-        try:
-            result = subprocess.run(
-                ["terraform", "version"],
-                capture_output=True,
-                timeout=10,
-            )
-            return result.returncode == 0
-        except (subprocess.TimeoutExpired, FileNotFoundError):
-            return False

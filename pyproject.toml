@@ -1,7 +1,7 @@
 [project]
 name = "threat2traffic"
-version = "0.1.0"
-description = "Automated malware execution environment synthesis"
+version = "1.5.0"
+description = "Evidence-guided lab design, Terraform generation and isolated traffic verification"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [

@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 from enum import Enum
 
+from ..argumentation.models import ExtensionResult
 from ..evidence_graph.models import SourceType, EvidenceNode
 
 
@@ -208,19 +209,37 @@ class CrossValidationRound:
     """Results of a cross-validation round where all agents validate surviving hypotheses."""
     round_number: int
     validations: List[ValidationResult] = field(default_factory=list)
+    discarded_votes: int = 0
+    unreviewed: Dict[str, List[str]] = field(default_factory=dict)
     reasoning_node_ids: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "round_number": self.round_number,
             "validations": [v.to_dict() for v in self.validations],
+            "discarded_votes": self.discarded_votes,
+            "unreviewed": self.unreviewed,
             "reasoning_node_ids": self.reasoning_node_ids,
         }
+
+
+def extension_record(extension: Optional[ExtensionResult], preferences: dict) -> Optional[dict]:
+    if extension is None:
+        return None
+    return {
+        "accepted": sorted(extension.accepted),
+        "rejected": sorted(extension.rejected),
+        "undecided": sorted(extension.undecided),
+        "iterations": extension.iterations,
+        "effective_attacks": extension.effective_attacks,
+        "preferences": preferences,
+    }
 
 
 @dataclass
 class AdversarialDeliberationResult:
     """Complete result of adversarial deliberation process."""
+    rounds_completed: int = 0
     debates: List[DebateSession] = field(default_factory=list)
     cross_validations: List[CrossValidationRound] = field(default_factory=list)
     total_conflicts_detected: int = 0
@@ -228,9 +247,13 @@ class AdversarialDeliberationResult:
     total_debates_conducted: int = 0
     total_reasoning_nodes_created: int = 0
     accepted_hypotheses: List[str] = field(default_factory=list)
+    final_extension: Optional[ExtensionResult] = None
+    preferences: Dict[str, Any] = field(default_factory=dict)
+    conflict_votes: List[dict] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
+            "rounds_completed": self.rounds_completed,
             "debates": [d.to_dict() for d in self.debates],
             "cross_validations": [cv.to_dict() for cv in self.cross_validations],
             "total_conflicts_detected": self.total_conflicts_detected,
@@ -238,4 +261,6 @@ class AdversarialDeliberationResult:
             "total_debates_conducted": self.total_debates_conducted,
             "total_reasoning_nodes_created": self.total_reasoning_nodes_created,
             "accepted_hypotheses": self.accepted_hypotheses,
+            "conflict_votes": self.conflict_votes,
+            "grounded_extension": extension_record(self.final_extension, self.preferences),
         }

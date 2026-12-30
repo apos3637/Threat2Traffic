@@ -51,9 +51,14 @@ class LLMClient:
         payload = {
             "model": self.config.model,
             "messages": messages,
-            "temperature": temperature or self.config.temperature,
-            "max_tokens": max_tokens or self.config.max_tokens,
         }
+        if self.config.base_url.rstrip("/") == "https://api.openai.com/v1":
+            payload["max_completion_tokens"] = max_tokens or self.config.max_tokens
+            if temperature is not None:
+                payload["temperature"] = temperature
+        else:
+            payload["temperature"] = self.config.temperature if temperature is None else temperature
+            payload["max_tokens"] = max_tokens or self.config.max_tokens
 
         if response_format:
             payload["response_format"] = response_format

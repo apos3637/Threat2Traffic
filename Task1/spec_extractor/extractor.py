@@ -1,40 +1,93 @@
-"""Extract EnvironmentSpecification from Evidence Graph conclusions."""
+"""Extract an auditable EnvironmentSpecification from accepted conclusions."""
 
-from typing import Any, Dict, List, Optional, Set
-from dataclasses import dataclass
+import re
 
-from ..evidence_graph.models import (
-    EvidenceNode,
-    NodeType,
-    ConstraintCategory,
-)
 from ..evidence_graph.graph import EvidenceGraph
-from .models import (
-    OSFamily,
-    Architecture,
-    NetworkProtocol,
-    ThreatCategory,
-    OSRequirement,
-    SoftwareDependency,
-    NetworkConstraint,
-    NetworkEndpoint,
-    HardwareProfile,
-    MITREMapping,
-    ThreatProfile,
-    AttackChainStep,
-    EnvironmentSpecification,
-)
+from ..evidence_graph.models import ConstraintCategory as Category, EvidenceNode
 from ..utils.logger import get_logger
+from .models import (
+    Architecture, ConstraintCoverage, EnvironmentSpecification, NetworkConstraint,
+    NetworkEndpoint, NetworkProtocol, OSFamily, OSRequirement, SoftwareDependency,
+)
 
 logger = get_logger("specification_extractor")
 
+_OS = {Category.OS_VERSION, Category.OS_ARCHITECTURE, Category.OS_LANGUAGE}
+_NETWORK = {Category.NETWORK_PROTOCOL, Category.NETWORK_PORT, Category.NETWORK_DOMAIN, Category.NETWORK_IP}
+_HARDWARE = {Category.HARDWARE_CPU, Category.HARDWARE_MEMORY, Category.HARDWARE_DISK, Category.ANTI_ANALYSIS}
+_RUNTIME_NAMES = (
+    (r"(?:\.net\b|\bdotnet\b)(?:\s+framework)?", ".NET Framework"),
+    (r"\bpython(?=\b|\d)", "Python"),
+    (r"\bjava\b(?:\s+runtime)?", "Java Runtime"),
+    (r"\bnode(?:\.js)?\b", "Node.js"),
+    (r"\bpowershell\b", "PowerShell"),
+    (r"\bvisual c\+\+(?:\s+runtime)?", "Visual C++ Runtime"),
+    (r"\bvcredist\b", "Visual C++ Redistributable"),
+)
+_VERSION = re.compile(
+    r"""["']?\s*\(?\s*(?:version\s*)?([<>!=~]=?|at least|at most)?\s*v?(\d+(?:\.\d+)*\+?)(?!\w|\.\d)""", re.I
+)
+_MANDATORY = re.compile(r"\b(?:require[ds]?|must|mandatory|need(?:s|ed)?)\b|必须|必需|需要|要求", re.I)
+_NEGATED = re.compile(r"(?:\bnot\b|n't)\s+(?:require[ds]?|mandatory|need(?:s|ed)?)\b|不(?:需要|要求|必需)", re.I)
+_INTERNET = re.compile(r"\binternet\b|互联网|外网", re.I)
+_PROXY = re.compile(r"\bprox(?:y|ies)\b|代理", re.I)
+_PROTOCOL_LIST = re.compile(r"[,;&、，]|/(?!\d)|\band\b", re.I)
+_QUOTED_PACKAGE = re.compile(r"""(["'])([\w.+-]+)\1""")
+
+
+def _required(node: EvidenceNode) -> bool:
+    """An observed protocol or file write alone does not mandate a service or disk."""
+    if "required" in node.metadata:
+        if type(node.metadata["required"]) is not bool:
+            raise ValueError("Conclusion required must be a boolean")
+        return node.metadata["required"]
+    if node.category in (Category.NETWORK_PROTOCOL, Category.FILE_SYSTEM, Category.ANTI_ANALYSIS):
+        return bool(_MANDATORY.search(_NEGATED.sub("", node.content)))
+    return True
+
+
+def _dependency_version(text: str) -> str | None:
+    match = _VERSION.match(text)
+    if match:
+        operator = (match[1] or "").lower()
+        return {"at least": ">=", "at most": "<="}.get(operator, operator) + match[2]
+    return None
+
+
+def _dependencies(text: str):
+    """Associate each version only with the adjacent dependency."""
+    found = False
+    # Keep quoted package IDs intact, even when they contain a runtime name.
+    quoted = [token for token in _QUOTED_PACKAGE.finditer(text)
+              if not re.fullmatch(r"python\d+(?:\.\d+)*", token[2], re.I)]
+    for match in quoted:
+        name = match[2]
+        kind = "software"
+        for pattern, runtime in _RUNTIME_NAMES:
+            if re.fullmatch(pattern, name, re.I):
+                name, kind = runtime, "runtime"
+                break
+        yield name, kind, _dependency_version(text[match.end():])
+        found = True
+    for pattern, runtime in _RUNTIME_NAMES:
+        for match in re.finditer(pattern, text, re.I):
+            if any(token.start() < match.start() < token.end() for token in quoted):
+                continue
+            name = runtime
+            suffix = text[match.end():]
+            # The unversioned package identifier python3 is already supported.
+            if name == "Python" and re.match(r"3\b(?!\.\d)", suffix):
+                name, suffix = "python3", suffix[1:]
+            yield name, "runtime", _dependency_version(suffix)
+            found = True
+    if not found:
+        match = re.search(r"""["']([^"']+)["']""", text) or re.search(r"\brequires?\s+([\w.+-]+)", text, re.I)
+        if match:
+            yield match[1], "software", _dependency_version(text[match.end():])
+
 
 class SpecificationExtractor:
-    """Extract structured EnvironmentSpecification from Evidence Graph.
-
-    Processes conclusion nodes (accepted hypotheses from grounded extension)
-    and serializes them into the output specification format.
-    """
+    """Map accepted constraints and retain every conclusion that cannot be mapped."""
 
     def extract(
         self,
@@ -43,337 +96,198 @@ class SpecificationExtractor:
         deliberation_rounds: int = 0,
         conflicts_resolved: int = 0,
     ) -> EnvironmentSpecification:
-        """Extract complete environment specification from graph.
-
-        Args:
-            graph: Evidence Graph with conclusions
-            sample_hash: SHA256 hash of the analyzed sample
-            deliberation_rounds: Number of deliberation rounds completed
-            conflicts_resolved: Number of conflicts resolved
-
-        Returns:
-            Complete EnvironmentSpecification
-        """
-        conclusions = graph.get_conclusions()
-        hypotheses = graph.get_hypotheses()
-
+        conclusions = sorted(graph.get_conclusions(), key=lambda node: node.id)
         logger.info(f"Extracting specification from {len(conclusions)} conclusions")
-
-        # Extract by category
-        os_req = self._extract_os_requirements(conclusions)
-        software_deps = self._extract_software_dependencies(conclusions)
-        network_constraints = self._extract_network_constraints(conclusions)
-        hardware_profile = self._extract_hardware_profile(conclusions)
-
-        # Calculate overall confidence for each component
-        self._calculate_confidences(
-            conclusions, os_req, software_deps, network_constraints, hardware_profile
-        )
-
         spec = EnvironmentSpecification(
             sample_hash=sample_hash,
-            os_requirements=os_req,
-            software_dependencies=software_deps,
-            network_constraints=network_constraints,
-            hardware_profile=hardware_profile,
+            os_requirements=OSRequirement(OSFamily.UNKNOWN),
+            network_constraints=NetworkConstraint(requires_internet=False, required_protocols=[]),
             grounded_extension_size=len(conclusions),
             deliberation_rounds=deliberation_rounds,
-            total_hypotheses=len(hypotheses),
+            total_hypotheses=len(graph.get_hypotheses()),
             conflicts_resolved=conflicts_resolved,
         )
+        for node in conclusions:
+            required = _required(node)
+            field = self._map(node, spec, required)
+            status = ("mapped" if field else "unsupported") if required else "advisory"
+            spec.constraint_coverage.append(ConstraintCoverage(
+                conclusion_id=node.id, category=node.category.value if node.category else "unknown",
+                status=status, field=field, detail=None if field else node.content,
+            ))
 
+        os_req, net = spec.os_requirements, spec.network_constraints
+        os_req.required_features = sorted(set(os_req.required_features))
+        os_req.specific_versions = sorted(set(os_req.specific_versions))
+        spec.required_permissions = sorted(set(spec.required_permissions))
+        net.protocols = sorted(set(net.protocols), key=lambda p: p.value)
+        net.required_protocols = sorted(set(net.required_protocols), key=lambda p: p.value)
+        net.ports = sorted(set(net.ports))
+        net.domains = sorted(set(net.domains))
+        net.ip_addresses = sorted(set(net.ip_addresses))
+        for component, categories in ((os_req, _OS), (net, _NETWORK), (spec.hardware_profile, _HARDWARE)):
+            scores = [node.confidence for node in conclusions if node.category in categories]
+            if scores:
+                component.confidence = sum(scores) / len(scores)
         return spec
 
-    def _extract_os_requirements(
-        self,
-        conclusions: List[EvidenceNode],
-    ) -> OSRequirement:
-        """Extract OS requirements from conclusions."""
-        os_family = OSFamily.UNKNOWN
-        architecture = Architecture.UNKNOWN
-        min_version = None
-        language = None
-        required_features = []
-        specific_versions = []
+    def _map(self, node: EvidenceNode, spec: EnvironmentSpecification, required: bool) -> str | None:
+        category, text = node.category, node.content
+        if category == Category.NETWORK_PROTOCOL:
+            net = spec.network_constraints
+            # A local protocol cannot stand in for an explicit connectivity
+            # requirement. Keep unrecognized list members in the coverage log.
+            if required and re.search(r"\bor\b", text, re.I):
+                return None  # The schema can only require a conjunction.
+            protocols, connectivity = [], None
+            for part in _PROTOCOL_LIST.split(text):
+                if not part.strip():
+                    continue
+                members = [p for p in NetworkProtocol if re.search(r"\b" + p.value + r"\b", part, re.I)]
+                if required:
+                    internet, proxy = bool(_INTERNET.search(part)), bool(_PROXY.search(part))
+                    if not (members or internet or proxy):
+                        return None
+                    if internet:
+                        net.requires_internet = True
+                        connectivity = "network_constraints.requires_internet"
+                    if proxy:
+                        net.uses_proxy = True
+                        connectivity = "network_constraints.uses_proxy"
+                protocols.extend(members)
+            if not protocols:
+                return connectivity
+            net.protocols.extend(protocols)
+            net.uses_tor |= NetworkProtocol.TOR in protocols
+            if required:
+                net.required_protocols.extend(protocols)
+                return "network_constraints.required_protocols"
+            return "network_constraints.protocols"
 
-        for node in conclusions:
-            content_lower = node.content.lower()
-
-            # OS Family detection
-            if node.category == ConstraintCategory.OS_VERSION:
-                if "windows" in content_lower:
-                    os_family = OSFamily.WINDOWS
-                    # Extract specific version
-                    for version in ["11", "10", "8.1", "8", "7", "server 2022", "server 2019", "server 2016"]:
-                        if version in content_lower:
-                            specific_versions.append(f"Windows {version}")
-                elif "linux" in content_lower:
-                    os_family = OSFamily.LINUX
-                    for distro in ["ubuntu", "debian", "centos", "rhel", "fedora"]:
-                        if distro in content_lower:
-                            specific_versions.append(distro.capitalize())
-                elif "macos" in content_lower or "mac os" in content_lower:
-                    os_family = OSFamily.MACOS
-                elif "android" in content_lower:
-                    os_family = OSFamily.ANDROID
-
-            # Architecture detection
-            if node.category == ConstraintCategory.OS_ARCHITECTURE:
-                if "x64" in content_lower or "64-bit" in content_lower or "amd64" in content_lower:
-                    architecture = Architecture.X64
-                elif "x86" in content_lower or "32-bit" in content_lower:
-                    architecture = Architecture.X86
-                elif "arm64" in content_lower or "aarch64" in content_lower:
-                    architecture = Architecture.ARM64
-                elif "arm" in content_lower:
-                    architecture = Architecture.ARM
-
-            # Language detection
-            if node.category == ConstraintCategory.OS_LANGUAGE:
-                if "english" in content_lower or "en-" in content_lower:
-                    language = "en-US"
-                elif "chinese" in content_lower or "zh-" in content_lower:
-                    language = "zh-CN"
-                elif "russian" in content_lower or "ru-" in content_lower:
-                    language = "ru-RU"
-
-            # Feature detection
-            if "powershell" in content_lower:
-                required_features.append("powershell")
-            if "wmi" in content_lower:
-                required_features.append("wmi")
-            if "dotnet" in content_lower or ".net" in content_lower:
-                required_features.append(".NET Framework")
-
-        return OSRequirement(
-            family=os_family,
-            min_version=min_version,
-            specific_versions=list(set(specific_versions)),
-            architecture=architecture,
-            language=language,
-            required_features=list(set(required_features)),
-        )
-
-    def _extract_software_dependencies(
-        self,
-        conclusions: List[EvidenceNode],
-    ) -> List[SoftwareDependency]:
-        """Extract software dependencies from conclusions."""
-        dependencies = []
-        seen_names = set()
-
-        for node in conclusions:
-            if node.category not in (
-                ConstraintCategory.SOFTWARE_DEPENDENCY,
-                ConstraintCategory.RUNTIME_DEPENDENCY,
-            ):
-                continue
-
-            content_lower = node.content.lower()
-
-            # Common runtime dependencies
-            runtime_patterns = [
-                (".net", "runtime", ".NET Framework"),
-                ("python", "runtime", "Python"),
-                ("java", "runtime", "Java Runtime"),
-                ("node", "runtime", "Node.js"),
-                ("powershell", "runtime", "PowerShell"),
-                ("visual c++", "runtime", "Visual C++ Runtime"),
-                ("vcredist", "runtime", "Visual C++ Redistributable"),
-            ]
-
-            for pattern, dep_type, name in runtime_patterns:
-                if pattern in content_lower and name not in seen_names:
-                    seen_names.add(name)
-                    dependencies.append(SoftwareDependency(
-                        name=name,
-                        type=dep_type,
-                        purpose=node.content,
-                        confidence=node.confidence,
+        if category in (Category.SOFTWARE_DEPENDENCY, Category.RUNTIME_DEPENDENCY):
+            dependencies = list(_dependencies(text))
+            for name, kind, version in dependencies:
+                if not any((d.name, d.version_constraint, d.required) == (name, version, required)
+                           for d in spec.software_dependencies):
+                    spec.software_dependencies.append(SoftwareDependency(
+                        name=name, type=kind, version_constraint=version, required=required,
+                        purpose=text, confidence=node.confidence,
                     ))
+            return "software_dependencies" if dependencies else None
 
-            # Generic extraction if no pattern matched
-            if node.category == ConstraintCategory.SOFTWARE_DEPENDENCY:
-                # Try to extract the dependency name from content
-                dep_name = self._extract_name_from_content(node.content)
-                if dep_name and dep_name not in seen_names:
-                    seen_names.add(dep_name)
-                    dependencies.append(SoftwareDependency(
-                        name=dep_name,
-                        type="software",
-                        purpose=node.content,
-                        confidence=node.confidence,
-                    ))
-
-        return dependencies
-
-    def _extract_network_constraints(
-        self,
-        conclusions: List[EvidenceNode],
-    ) -> NetworkConstraint:
-        """Extract network constraints from conclusions."""
-        constraint = NetworkConstraint()
-        protocols = set()
-        ports = set()
-        domains = set()
-        ips = set()
-        endpoints = []
-
-        for node in conclusions:
-            content_lower = node.content.lower()
-
-            if node.category == ConstraintCategory.NETWORK_PROTOCOL:
-                if "http" in content_lower:
-                    protocols.add(NetworkProtocol.HTTPS if "https" in content_lower else NetworkProtocol.HTTP)
-                if "dns" in content_lower:
-                    protocols.add(NetworkProtocol.DNS)
-                if "smtp" in content_lower:
-                    protocols.add(NetworkProtocol.SMTP)
-                if "ftp" in content_lower:
-                    protocols.add(NetworkProtocol.FTP)
-                if "irc" in content_lower:
-                    protocols.add(NetworkProtocol.IRC)
-                if "tor" in content_lower:
-                    protocols.add(NetworkProtocol.TOR)
-                    constraint.uses_tor = True
-
-            elif node.category == ConstraintCategory.NETWORK_PORT:
-                # Extract port numbers
-                import re
-                port_matches = re.findall(r'\b(\d{1,5})\b', node.content)
-                for port in port_matches:
-                    port_num = int(port)
-                    if 1 <= port_num <= 65535:
-                        ports.add(port_num)
-
-            elif node.category == ConstraintCategory.NETWORK_DOMAIN:
-                # Extract domains
-                import re
-                domain_pattern = r'[a-zA-Z0-9][-a-zA-Z0-9]*\.[a-zA-Z]{2,}'
-                domain_matches = re.findall(domain_pattern, node.content)
-                domains.update(domain_matches)
-
-                for domain in domain_matches:
-                    endpoints.append(NetworkEndpoint(
-                        type="domain",
-                        value=domain,
-                        purpose="c2" if "c2" in content_lower or "command" in content_lower else None,
-                    ))
-
-            elif node.category == ConstraintCategory.NETWORK_IP:
-                # Extract IP addresses
-                import re
-                ip_pattern = r'\b(?:\d{1,3}\.){3}\d{1,3}\b'
-                ip_matches = re.findall(ip_pattern, node.content)
-                ips.update(ip_matches)
-
-                for ip in ip_matches:
-                    endpoints.append(NetworkEndpoint(
-                        type="ip",
-                        value=ip,
-                        purpose="c2" if "c2" in content_lower or "command" in content_lower else None,
-                    ))
-
-        constraint.protocols = list(protocols)
-        constraint.ports = sorted(ports)
-        constraint.domains = list(domains)
-        constraint.ip_addresses = list(ips)
-        constraint.endpoints = endpoints
-        constraint.requires_internet = len(domains) > 0 or len(ips) > 0
-
-        return constraint
-
-    def _extract_hardware_profile(
-        self,
-        conclusions: List[EvidenceNode],
-    ) -> HardwareProfile:
-        """Extract hardware profile from conclusions."""
-        profile = HardwareProfile()
-
-        for node in conclusions:
-            content_lower = node.content.lower()
-
-            if node.category == ConstraintCategory.HARDWARE_MEMORY:
-                import re
-                mem_match = re.search(r'(\d+)\s*(mb|gb)', content_lower)
-                if mem_match:
-                    amount = int(mem_match.group(1))
-                    unit = mem_match.group(2)
-                    profile.min_memory_mb = amount * 1024 if unit == "gb" else amount
-
-            elif node.category == ConstraintCategory.HARDWARE_DISK:
-                import re
-                disk_match = re.search(r'(\d+)\s*(mb|gb)', content_lower)
-                if disk_match:
-                    amount = int(disk_match.group(1))
-                    unit = disk_match.group(2)
-                    profile.min_disk_mb = amount * 1024 if unit == "gb" else amount
-
-            elif node.category == ConstraintCategory.ANTI_ANALYSIS:
-                if "vm" in content_lower or "virtual" in content_lower:
-                    profile.vm_detection = True
-                if "sandbox" in content_lower:
-                    profile.sandbox_detection = True
-
-        return profile
-
-    def _calculate_confidences(
-        self,
-        conclusions: List[EvidenceNode],
-        os_req: OSRequirement,
-        software_deps: List[SoftwareDependency],
-        network: NetworkConstraint,
-        hardware: HardwareProfile,
-    ) -> None:
-        """Calculate aggregate confidence scores for each component."""
-        os_conclusions = [
-            c for c in conclusions
-            if c.category in (ConstraintCategory.OS_VERSION, ConstraintCategory.OS_ARCHITECTURE, ConstraintCategory.OS_LANGUAGE)
-        ]
-        if os_conclusions:
-            os_req.confidence = sum(c.confidence for c in os_conclusions) / len(os_conclusions)
-
-        network_conclusions = [
-            c for c in conclusions
-            if c.category in (
-                ConstraintCategory.NETWORK_PROTOCOL,
-                ConstraintCategory.NETWORK_PORT,
-                ConstraintCategory.NETWORK_DOMAIN,
-                ConstraintCategory.NETWORK_IP,
-            )
-        ]
-        if network_conclusions:
-            network.confidence = sum(c.confidence for c in network_conclusions) / len(network_conclusions)
-
-        hardware_conclusions = [
-            c for c in conclusions
-            if c.category in (
-                ConstraintCategory.HARDWARE_CPU,
-                ConstraintCategory.HARDWARE_MEMORY,
-                ConstraintCategory.HARDWARE_DISK,
-                ConstraintCategory.ANTI_ANALYSIS,
-            )
-        ]
-        if hardware_conclusions:
-            hardware.confidence = sum(c.confidence for c in hardware_conclusions) / len(hardware_conclusions)
-
-    def _extract_name_from_content(self, content: str) -> Optional[str]:
-        """Try to extract a dependency name from content text."""
-        # Simple heuristic: look for quoted strings or known patterns
-        import re
-
-        # Look for quoted names
-        quoted = re.search(r'"([^"]+)"', content)
-        if quoted:
-            return quoted.group(1)
-
-        quoted = re.search(r"'([^']+)'", content)
-        if quoted:
-            return quoted.group(1)
-
-        # Look for "requires X" pattern
-        requires = re.search(r'requires?\s+(\w+)', content, re.IGNORECASE)
-        if requires:
-            return requires.group(1)
-
+        if category == Category.ANTI_ANALYSIS:
+            hw = spec.hardware_profile
+            hw.vm_detection |= bool(re.search(r"\bvm\b|virtual", text, re.I))
+            hw.sandbox_detection |= "sandbox" in text.lower()
+            return None if required else "hardware_profile"
+        if not required:
+            return None
+        if category in _OS:
+            return self._os(node, spec.os_requirements)
+        if category in _NETWORK:
+            return self._network(node, spec.network_constraints)
+        if category == Category.PERMISSION:
+            permission = "administrator" if re.search(r"\badmin(?:istrator|istrative)?\b|管理员", text, re.I) else text
+            spec.required_permissions.append(permission)
+            return "required_permissions"
+        if category == Category.HARDWARE_CPU:
+            spec.hardware_profile.cpu_features.append(text)
+            return "hardware_profile.cpu_features"
+        if category in (Category.HARDWARE_MEMORY, Category.HARDWARE_DISK):
+            match = re.search(r"(?<![\d.])(\d+)\s*([mg])i?b\b", text, re.I)
+            if not match:
+                return None
+            minimum = int(match[1]) * (1024 if match[2].lower() == "g" else 1)
+            hw = spec.hardware_profile
+            if category == Category.HARDWARE_MEMORY:
+                hw.min_memory_mb = max(hw.min_memory_mb or 0, minimum)
+                return "hardware_profile.min_memory_mb"
+            hw.min_disk_mb = max(hw.min_disk_mb or 0, minimum)
+            return "hardware_profile.min_disk_mb"
+        if category == Category.FILE_SYSTEM:
+            # Specific paths, sizes and persistent storage cannot be represented by this flag.
+            if (re.search(r"\b(?:temp(?:orary)?|scratch)\b|临时", text, re.I)
+                    and not re.search(r"[/\\]|\d\s*(?:[kmgt]i?b|bytes?)\b", text, re.I)):
+                spec.hardware_profile.requires_temporary_storage = True
+                return "hardware_profile.requires_temporary_storage"
         return None
+
+    @staticmethod
+    def _os(node: EvidenceNode, req: OSRequirement) -> str | None:
+        text = node.content.lower()
+        if node.category == Category.OS_ARCHITECTURE:
+            for pattern, arch in ((r"arm64|aarch64", Architecture.ARM64), (r"\barm\b", Architecture.ARM),
+                                  (r"x64|x86[_-]64|amd64|64-bit", Architecture.X64),
+                                  (r"x86|32-bit", Architecture.X86)):
+                if re.search(pattern, text):
+                    if req.architecture not in (Architecture.UNKNOWN, arch):
+                        return None
+                    req.architecture = arch
+                    return "os_requirements.architecture"
+            return None
+        if node.category == Category.OS_LANGUAGE:
+            for pattern, language in (("english|en-", "en-US"), ("chinese|zh-", "zh-CN"), ("russian|ru-", "ru-RU")):
+                if re.search(pattern, text):
+                    if req.language not in (None, language):
+                        return None
+                    req.language = language
+                    return "os_requirements.language"
+            return None
+
+        for feature in ("powershell", "wmi"):
+            if feature in text:
+                req.required_features.append(feature)
+        if "dotnet" in text or ".net" in text:
+            req.required_features.append(".NET Framework")
+        versions = []
+        distros = re.findall(r"\b(ubuntu|debian|centos|rhel|fedora)\b"
+                             r"(?:\s+(?:linux\s+)?(?:version\s+)?v?(\d+(?:\.\d+)*))?", text)
+        if "windows" in text:
+            family = OSFamily.WINDOWS
+            versions = ["Windows " + v for v in re.findall(
+                r"\bwindows\s+(?:version\s+)?((?:server\s+)?\d+(?:\.\d+)*)", text)]
+        elif "linux" in text or distros:
+            family = OSFamily.LINUX
+            versions = [f"{name.capitalize()} {version}".strip() for name, version in distros]
+            # Do not collapse a numeric kernel or an unparsed release condition to generic Linux.
+            if re.search(r"\d+\.\d+", text) and not any(version for _, version in distros):
+                if req.family == OSFamily.UNKNOWN:
+                    req.family = family
+                return None
+        elif "macos" in text or "mac os" in text:
+            family = OSFamily.MACOS
+        elif "android" in text:
+            family = OSFamily.ANDROID
+        elif re.search(r"\bios\b", text):
+            family = OSFamily.IOS
+        else:
+            return None
+        if req.family not in (OSFamily.UNKNOWN, family):
+            return None
+        req.family = family
+        req.specific_versions.extend(versions)
+        return "os_requirements.specific_versions" if versions else "os_requirements.family"
+
+    @staticmethod
+    def _network(node: EvidenceNode, net: NetworkConstraint) -> str | None:
+        if node.category == Category.NETWORK_PORT:
+            ports = [int(port) for port in re.findall(r"\b\d{1,5}\b", node.content)]
+            if not ports or not all(1 <= port <= 65535 for port in ports):
+                return None
+            net.ports.extend(ports)
+            return "network_constraints.ports"
+
+        if node.category == Category.NETWORK_DOMAIN:
+            kind = "domain"
+            values = re.findall(r"(?:[a-zA-Z0-9][-a-zA-Z0-9]*\.)+[a-zA-Z]{2,}", node.content)
+            net.domains.extend(values)
+        else:
+            kind = "ip"
+            values = re.findall(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", node.content)
+            net.ip_addresses.extend(values)
+        if not values:
+            return None
+        purpose = "c2" if re.search(r"c2|command", node.content, re.I) else None
+        net.endpoints.extend(NetworkEndpoint(type=kind, value=value, purpose=purpose) for value in values)
+        net.requires_internet = True
+        return "network_constraints.endpoints"

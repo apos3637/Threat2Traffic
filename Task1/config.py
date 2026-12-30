@@ -40,13 +40,20 @@ class AAFConfig:
     max_iterations: int = 100  # Max iterations for fixed-point
 
 
+def validate_conflict_sampling(ensemble_samples: int, conflict_threshold: float) -> None:
+    if type(ensemble_samples) is not int or ensemble_samples < 1:
+        raise ValueError("ensemble_samples must be a positive integer")
+    if type(conflict_threshold) not in (float, int) or not 0 < conflict_threshold <= 1:
+        raise ValueError("conflict_threshold must be in (0, 1]")
+
+
 @dataclass
 class DeliberationConfig:
     """Deliberation process configuration."""
     max_rounds: int = 1  # Maximum deliberation rounds (limited for performance)
     convergence_threshold: float = 0.9  # Stop when this % of hypotheses are decided
-    ensemble_samples: int = 5  # Samples for conflict detection
-    conflict_threshold: float = 0.7  # Min samples to confirm a conflict
+    ensemble_samples: int = 5  # Independent samples per unordered pair
+    conflict_threshold: float = 0.7  # Minimum fraction of affirmative votes
 
     # Adversarial debate settings
     debate_rounds: int = 2              # Max rounds per individual debate (reduced from 3)
@@ -57,6 +64,11 @@ class DeliberationConfig:
     use_adversarial_mode: bool = True     # Use AdversarialCoordinator
     max_debates_per_round: int = 5       # Limit debates per round to control LLM calls
     min_conflict_severity: float = 0.6   # Only debate high-severity conflicts
+
+    def __post_init__(self):
+        if self.max_rounds < 1:
+            raise ValueError("max_rounds must be positive")
+        validate_conflict_sampling(self.ensemble_samples, self.conflict_threshold)
 
 
 @dataclass
@@ -101,14 +113,15 @@ class Config:
 
         # Load AAF parameters from env if available
         aaf_config = AAFConfig(
-            alpha=float(os.getenv("AAF_ALPHA", "0.7")),
-            beta=float(os.getenv("AAF_BETA", "0.3")),
+            alpha=float(os.getenv("AAF_ALPHA", str(AAFConfig.alpha))),
+            beta=float(os.getenv("AAF_BETA", str(AAFConfig.beta))),
         )
 
         # Load deliberation parameters from env if available
         deliberation_config = DeliberationConfig(
-            max_rounds=int(os.getenv("DELIBERATION_ROUNDS", "1")),
-            ensemble_samples=int(os.getenv("ENSEMBLE_SAMPLES", "5")),
+            max_rounds=int(os.getenv("DELIBERATION_ROUNDS", str(DeliberationConfig.max_rounds))),
+            ensemble_samples=int(os.getenv("ENSEMBLE_SAMPLES", str(DeliberationConfig.ensemble_samples))),
+            conflict_threshold=float(os.getenv("CONFLICT_THRESHOLD", str(DeliberationConfig.conflict_threshold))),
             debate_rounds=int(os.getenv("DEBATE_ROUNDS", "2")),
             debate_convergence_gap=float(os.getenv("DEBATE_CONVERGENCE_GAP", "0.3")),
             enable_cross_validation=os.getenv("ENABLE_CROSS_VALIDATION", "true").lower() == "true",

@@ -22,6 +22,10 @@ class GroundedExtensionConfig:
     max_iterations: int = 100  # Safety limit
     use_preference_filtering: bool = True  # Filter attacks by preference
 
+    def __post_init__(self):
+        if self.max_iterations < 1:
+            raise ValueError("max_iterations must be positive")
+
 
 class GroundedExtensionSolver:
     """Computes the grounded extension of an AAF.
@@ -47,6 +51,12 @@ class GroundedExtensionSolver:
         self.config = config or GroundedExtensionConfig()
         self.preference_calculator = preference_calculator
 
+    def _effective_framework(self, framework: ArgumentationFramework) -> ArgumentationFramework:
+        if self.config.use_preference_filtering and self.preference_calculator:
+            resolver = PreferenceBasedAttackResolver(self.preference_calculator)
+            return resolver.filter_successful_attacks(framework)
+        return framework
+
     def compute(
         self,
         framework: ArgumentationFramework,
@@ -58,11 +68,7 @@ class GroundedExtensionSolver:
         - rejected: arguments attacked by E_gr members
         - undecided: remaining arguments
         """
-        # Optionally filter attacks based on preference
-        working_framework = framework
-        if self.config.use_preference_filtering and self.preference_calculator:
-            resolver = PreferenceBasedAttackResolver(self.preference_calculator)
-            working_framework = resolver.filter_successful_attacks(framework)
+        working_framework = self._effective_framework(framework)
 
         # Initialize
         accepted: Set[str] = set()
@@ -100,6 +106,9 @@ class GroundedExtensionSolver:
                     rejected.add(arg_id)
                     changed = True
 
+        if changed and working_framework.get_defense_set(accepted) != accepted:
+            raise RuntimeError("Grounded extension did not converge within max_iterations")
+
         # Update argument statuses
         for arg_id, arg in framework.arguments.items():
             if arg_id in accepted:
@@ -116,6 +125,10 @@ class GroundedExtensionSolver:
             rejected=rejected,
             undecided=undecided,
             iterations=iteration,
+            effective_attacks=[
+                {"attacker_id": attack.attacker_id, "target_id": attack.target_id}
+                for attack in sorted(working_framework.attacks, key=lambda a: (a.attacker_id, a.target_id))
+            ],
         )
 
     def compute_characteristic_function(
@@ -127,7 +140,7 @@ class GroundedExtensionSolver:
 
         The characteristic function returns all arguments defended by S.
         """
-        return framework.get_defense_set(argument_set)
+        return self._effective_framework(framework).get_defense_set(argument_set)
 
     def verify_grounded_extension(
         self,
@@ -139,16 +152,15 @@ class GroundedExtensionSolver:
         The grounded extension is the least fixed point of F.
         F(E_gr) = E_gr and E_gr ⊆ E for all complete extensions E.
         """
-        # Check conflict-free
-        if not framework.is_conflict_free(extension):
-            return False
-
-        # Check fixed point: F(extension) = extension
-        defended = framework.get_defense_set(extension)
-        if defended != extension:
-            return False
-
-        return True
+        # A tied pair also has non-grounded fixed points containing one side.
+        # Iterate from the empty set to verify minimality without changing statuses.
+        effective = self._effective_framework(framework)
+        current = set()
+        while True:
+            defended = effective.get_defense_set(current)
+            if defended == current:
+                return extension == current
+            current = defended
 
 
 class IncrementalGroundedSolver:
@@ -161,6 +173,7 @@ class IncrementalGroundedSolver:
         self.solver = base_solver
         self._cached_result: Optional[ExtensionResult] = None
         self._cached_framework: Optional[ArgumentationFramework] = None
+        self._cached_state = None
 
     def compute(
         self,
@@ -168,24 +181,21 @@ class IncrementalGroundedSolver:
         force_recompute: bool = False,
     ) -> ExtensionResult:
         """Compute grounded extension, using cache if possible."""
-        if force_recompute or self._needs_recompute(framework):
+        # The framework is mutable. Comparing its size with a saved reference
+        # misses changed preferences and in-place additions of new defenders.
+        state = (
+            self.solver.config.use_preference_filtering,
+            self.solver.config.max_iterations,
+            self.solver.preference_calculator is not None,
+            tuple((key, id(arg), arg.preference) for key, arg in framework.arguments.items()),
+            frozenset((a.attacker_id, a.target_id) for a in framework.attacks),
+        )
+        if force_recompute or self._cached_framework is not framework or state != self._cached_state:
             self._cached_result = self.solver.compute(framework)
             self._cached_framework = framework
+            self._cached_state = state
 
         return self._cached_result
-
-    def _needs_recompute(self, framework: ArgumentationFramework) -> bool:
-        """Check if recomputation is needed."""
-        if self._cached_result is None or self._cached_framework is None:
-            return True
-
-        # Simple check: argument/attack count changed
-        if framework.argument_count != self._cached_framework.argument_count:
-            return True
-        if framework.attack_count != self._cached_framework.attack_count:
-            return True
-
-        return False
 
     def add_argument_and_update(
         self,
@@ -200,3 +210,4 @@ class IncrementalGroundedSolver:
         """Invalidate the cached result."""
         self._cached_result = None
         self._cached_framework = None
+        self._cached_state = None
